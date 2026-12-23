@@ -1,4 +1,6 @@
 {
-  "updated_at": "2026-10-30T05:59:44.639717+00:00",
-  "phase": "complete"
+  "updated_at": "2026-12-23T10:53:49+00:00",
+  "phase": "complete",
+  "providers": ["Mapillary", "KartaView", "SRView"],
+  "srview_missing_capture_dates_assigned_to": 2023
 }

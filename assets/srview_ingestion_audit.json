@@ -1,0 +1,17 @@
+{
+  "route_files": 176,
+  "source_points": 1283682,
+  "points_by_year": {
+    "2020": 0,
+    "2021": 0,
+    "2022": 598388,
+    "2023": 685294,
+    "2024": 0,
+    "2025": 0,
+    "2026": 0
+  },
+  "missing_capture_dates_assigned_to_2023": 96437,
+  "source_groups": 3747,
+  "track_fragments": 12486,
+  "maximum_join_gap_metres": 100.0
+}

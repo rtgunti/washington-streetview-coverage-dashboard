@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Interactive Washington Mapillary and KartaView coverage dashboard."""
+"""Interactive Washington street-view coverage dashboard."""
 
 from __future__ import annotations
 
@@ -25,17 +25,27 @@ TRACKS_GPKG = DATA_DIR / "imagery_tracks_by_year.gpkg"
 MAP_COVERAGE_FILES = {
     "Mapillary": DATA_DIR / "mapillary_coverage_2020_2026.fgb",
     "KartaView": DATA_DIR / "kartaview_coverage_2020_2026.fgb",
+    "SRView": DATA_DIR / "srview_coverage_2020_2026.fgb",
 }
 WASHINGTON_BOUNDARY = DATA_DIR / "washington_state_boundary.geojson"
 STATE_JSON = DATA_DIR / "statewide_analysis_state.json"
 KARTAVIEW_CACHE = DATA_DIR / "kartaview_cache.sqlite"
 YEARS = list(range(2020, 2027))
-PROVIDER_COLORS = {"Mapillary": "#168f75", "KartaView": "#7856c8"}
+PROVIDER_COLORS = {
+    "Mapillary": "#168f75",
+    "KartaView": "#7856c8",
+    "SRView": "#d97706",
+}
 DEFAULT_COVERAGE_RASTERS = {
     "Mapillary": "app/static/mapillary_coverage_default.png",
     "KartaView": "app/static/kartaview_coverage_default.png",
+    "SRView": "app/static/srview_coverage_default.png",
 }
-DEFAULT_COVERAGE_COUNTS = {"Mapillary": 764_718, "KartaView": 299_710}
+DEFAULT_COVERAGE_COUNTS = {
+    "Mapillary": 764_718,
+    "KartaView": 299_710,
+    "SRView": 349_072,
+}
 DEFAULT_RASTER_BOUNDS = [-124.95, 45.30, -116.80, 49.20]
 ROAD_CLASS_ORDER = [
     "motorway",
@@ -446,8 +456,8 @@ def combined_class_chart(frame: pd.DataFrame) -> alt.LayerChart:
 
 
 def overlap_chart(frame: pd.DataFrame) -> alt.VConcatChart:
-    order = ["Mapillary only", "Both", "KartaView only", "Neither"]
-    colors = [PROVIDER_COLORS["Mapillary"], "#33443d", PROVIDER_COLORS["KartaView"], "#c8ceca"]
+    order = ["One source", "Two sources", "All three", "Neither"]
+    colors = ["#8fc7ba", "#397c6f", "#17231f", "#c8ceca"]
     tick_step = 50_000
     total_road_km = float(frame["road_km"].sum())
     axis_max = max(tick_step, int(np.ceil(total_road_km / tick_step) * tick_step))
@@ -1035,25 +1045,16 @@ def render_explore_tab(
         years_to_show = [focus_year]
         time_label = str(focus_year)
         cumulative_col.caption(f"Showing imagery captured in {focus_year} only.")
-    provider_toggle_cols = st.columns(2)
-    show_mapillary = provider_toggle_cols[0].checkbox(
-        "Mapillary layer",
-        value=True,
-        key="show_mapillary_layer",
-    )
-    show_kartaview = provider_toggle_cols[1].checkbox(
-        "KartaView layer",
-        value=True,
-        key="show_kartaview_layer",
-    )
-    providers_to_show = [
-        provider
-        for provider, visible in (
-            ("Mapillary", show_mapillary),
-            ("KartaView", show_kartaview),
+    provider_toggle_cols = st.columns(len(PROVIDER_COLORS))
+    providers_to_show = []
+    for column, provider in zip(provider_toggle_cols, PROVIDER_COLORS):
+        visible = column.checkbox(
+            f"{provider} layer",
+            value=True,
+            key=f"show_{provider.lower()}_layer",
         )
-        if visible
-    ]
+        if visible:
+            providers_to_show.append(provider)
     focus_location = None
     if "focus_latitude" in st.session_state and "focus_longitude" in st.session_state:
         focus_location = (
@@ -1067,7 +1068,7 @@ def render_explore_tab(
             "Cumulative mode unions unique road segments touched in any included year."
         )
     if not complete_comparison:
-        st.caption("KartaView statewide collection is still in progress; its comparison will update after refresh.")
+        st.caption("One or more statewide provider layers are incomplete.")
 
     st.markdown('<div class="section-rule"></div>', unsafe_allow_html=True)
     render_covered_roads_map(
@@ -1134,7 +1135,7 @@ def render_explore_tab(
             ),
         )
         st.caption(
-            "Map layers: light basemap roads · teal/purple derived road coverage · "
+            "Map layers: light basemap roads · teal/purple/amber derived road coverage · "
             "narrow provider-colored source tracks · white dot searched coordinate."
         )
 
@@ -1222,38 +1223,32 @@ def render_compare_tab(
         ignore_index=True,
     )
     order = {name: index for index, name in enumerate(
-        ["Mapillary only", "Both", "KartaView only", "Neither"]
+        ["One source", "Two sources", "All three", "Neither"]
     )}
     mix["order"] = mix["availability"].map(order)
     mix["share_pct"] = np.where(
         denominator > 0, mix["road_km"] / denominator * 100.0, 0.0
     )
     combined_pct = union_km / denominator * 100.0 if denominator > 0 else 0.0
-    map_pct = float(totals.loc["Mapillary", "touched_pct"]) if "Mapillary" in totals.index else 0.0
-    karta_pct = float(totals.loc["KartaView", "touched_pct"]) if "KartaView" in totals.index else 0.0
-
-    metric_cols = st.columns([1.6, 1, 1])
+    metric_cols = st.columns([1.6, 1, 1, 1])
     metric_cols[0].metric(
         f"Total coverage · {union_km:,.0f} km",
         f"{combined_pct:.2f}%",
     )
-    metric_cols[1].metric(
-        f"Mapillary · {float(totals.loc['Mapillary', 'touched_road_km']):,.0f} km"
-        if "Mapillary" in totals.index else "Mapillary",
-        f"{map_pct:.2f}%" if "Mapillary" in totals.index else "Pending",
-    )
-    metric_cols[2].metric(
-        f"KartaView · {float(totals.loc['KartaView', 'touched_road_km']):,.0f} km"
-        if "KartaView" in totals.index else "KartaView",
-        f"{karta_pct:.2f}%" if "KartaView" in totals.index else "Pending",
-    )
+    for column, provider in zip(metric_cols[1:], PROVIDER_COLORS):
+        if provider in totals.index:
+            column.metric(
+                f"{provider} · {float(totals.loc[provider, 'touched_road_km']):,.0f} km",
+                f"{float(totals.loc[provider, 'touched_pct']):.2f}%",
+            )
+        else:
+            column.metric(provider, "Pending")
 
-    st.subheader("Provider availability across the selected road network")
+    st.subheader("Number of imagery sources across the selected road network")
     st.altair_chart(overlap_chart(mix), use_container_width=True)
     st.caption(
-        "Teal: Mapillary only · charcoal: both · purple: KartaView only · gray: neither. "
-        "Availability uses unique Overture segments of at most 50 metres; “both” "
-        "means each provider touched the segment by the selected cutoff year."
+        "Each unique Overture segment is classified by whether one, two, or all three "
+        "imagery sources had coverage by the selected cutoff year."
     )
     combined_class = (
         selected_overlap.groupby("road_class", as_index=False)
@@ -1276,7 +1271,7 @@ def render_compare_tab(
         st.altair_chart(combined_class_chart(combined_class), use_container_width=True)
     st.caption(
         "Each road segment is counted once when imagery is available from Mapillary, "
-        "KartaView, or both."
+        "KartaView, SRView, or any combination of them."
     )
 
     st.subheader("Provider comparison by road class")
@@ -1317,7 +1312,7 @@ def main() -> None:
         """
         <div class="coverage-subtitle">
         See where Washington's roads have street-view imagery—and where the map
-        still goes dark. Compare Mapillary and KartaView coverage across the
+        still goes dark. Compare Mapillary, KartaView, and WSDOT SRView coverage across the
         Overture road network, by year and road class.
         </div>
         """,
@@ -1328,7 +1323,7 @@ def main() -> None:
         unsafe_allow_html=True,
     )
     if not complete_comparison:
-        st.warning("KartaView collection is still in progress; comparison results are incomplete.")
+        st.warning("One or more provider datasets are incomplete; comparison results may be partial.")
 
     road_options = [
         rc
@@ -1416,8 +1411,9 @@ def main() -> None:
         count each canonical road segment once, beginning with the first year in
         which a provider touches it. Coverage indicates imagery availability—not
         image quality, field of view, or current accessibility. KartaView tracks
-        are reconstructed from complete ordered sequence photos; gaps greater
-        than 100 metres are not joined.
+        and SRView stations are reconstructed as tracks; gaps greater than 100
+        metres are not joined. SRView points without capture timestamps are
+        assigned to 2023 for this analysis.
         </div>
         """,
         unsafe_allow_html=True,
