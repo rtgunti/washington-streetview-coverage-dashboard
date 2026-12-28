@@ -1264,16 +1264,6 @@ def choose_coverage_period(years: list[int], key: str) -> tuple[int, int]:
     return start_year, end_year
 
 
-@st.cache_data(show_spinner=False)
-def load_city_options(path: Path, version: int) -> pd.DataFrame:
-    del version
-    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as connection:
-        return pd.read_sql_query(
-            "SELECT city_id, name, kind FROM cities ORDER BY name, kind, slug",
-            connection,
-        ).set_index("city_id")
-
-
 @st.cache_data(show_spinner=False, max_entries=128)
 def load_city_summary(path: Path, version: int, city_id: int, start_year: int, end_year: int) -> pd.DataFrame:
     del version
@@ -1380,9 +1370,10 @@ def load_city_overview(path: Path, version: int, start_year: int, end_year: int,
     return mix, cities
 
 
-def render_city_overview(start_year: int, end_year: int, road_classes: tuple[str, ...]) -> None:
+def render_cities(start_year: int, end_year: int, road_classes: tuple[str, ...]) -> None:
+    version = file_version(CITY_COVERAGE_DB)
     mix, cities = load_city_overview(
-        CITY_COVERAGE_DB, file_version(CITY_COVERAGE_DB), start_year, end_year, road_classes
+        CITY_COVERAGE_DB, version, start_year, end_year, road_classes
     )
     covered_km = mix.loc[mix["sources"] > 0, "road_km"].sum()
     total_km = mix["road_km"].sum()
@@ -1397,21 +1388,27 @@ def render_city_overview(start_year: int, end_year: int, road_classes: tuple[str
         st.info("The processing boundaries contain no roads in the selected classes.")
     st.caption("Road portions inside overlapping boundaries count once in the combined bar.")
 
-    st.subheader("Coverage by city or processing boundary")
+    st.subheader("Explore a city or processing boundary")
     labels = cities.sort_values("boundary").set_index("city_id")["boundary"].to_dict()
-    boundary_id = st.selectbox(
+    city_id = st.selectbox(
         "Find a city or boundary", list(labels), index=None,
         placeholder="Type a city or boundary name", format_func=labels.__getitem__,
-        key="city_overview_boundary",
+        key="city_detail_id",
     )
-    if boundary_id is not None:
-        st.session_state["open_city_detail"] = int(boundary_id)
-        st.rerun()
-    st.caption("Click a column heading to sort. Select a row to open City detail.")
-    selection = st.dataframe(
+    if city_id is not None:
+        render_city_coverage(version, city_id, labels[city_id], start_year, end_year, road_classes)
+
+    def select_boundary_row() -> None:
+        rows = st.session_state["city_ranking"]["selection"]["rows"]
+        if rows:
+            st.session_state["city_detail_id"] = int(cities.iloc[rows[0]].city_id)
+
+    st.subheader("Compare boundaries")
+    st.caption("Sort by any column or select a row to view its coverage above.")
+    st.dataframe(
         cities.drop(columns="city_id"),
         hide_index=True, use_container_width=True,
-        on_select="rerun", selection_mode="single-row",
+        key="city_ranking", on_select=select_boundary_row, selection_mode="single-row",
         column_config={
             "boundary": "City or boundary",
             "any_pct": st.column_config.NumberColumn("Any-source coverage (%)", format="%.2f"),
@@ -1419,28 +1416,14 @@ def render_city_overview(start_year: int, end_year: int, road_classes: tuple[str
             "road_km": st.column_config.NumberColumn("Total roads (km)", format="%.2f"),
         },
     )
-    if selection.selection.rows:
-        st.session_state["open_city_detail"] = int(cities.iloc[selection.selection.rows[0]].city_id)
-        st.rerun()
 
 
-def render_city_coverage(start_year: int, end_year: int, road_classes: tuple[str, ...]) -> None:
-    if not CITY_COVERAGE_DB.is_file():
-        st.info("The precomputed city coverage dataset is unavailable.")
-        return
-    version = file_version(CITY_COVERAGE_DB)
-    cities = load_city_options(CITY_COVERAGE_DB, version)
-    labels = {
-        row.Index: f"{row.name} · {row.kind}"
-        for row in cities.itertuples()
-    }
-    city_id = st.selectbox(
-        "City or processing boundary", list(labels),
-        index=None, placeholder="Search for a city", format_func=labels.__getitem__, key="city_detail_id",
-    )
-    if city_id is None:
-        st.info("Choose a city or processing boundary to see its coverage.")
-        return
+def render_city_coverage(
+    version: int, city_id: int, label: str, start_year: int, end_year: int,
+    road_classes: tuple[str, ...],
+) -> None:
+    period = coverage_period_label(start_year, end_year)
+    st.subheader(f"{label} · {period}")
     summary = load_city_summary(CITY_COVERAGE_DB, version, city_id, start_year, end_year)
     summary = summary.loc[summary.index.isin(road_classes)]
     if summary.empty:
@@ -1448,8 +1431,6 @@ def render_city_coverage(start_year: int, end_year: int, road_classes: tuple[str
         render_city_map(version, city_id, start_year, end_year, road_classes)
         return
     totals = summary.select_dtypes(include="number").filter(regex="_km$").sum()
-    period = coverage_period_label(start_year, end_year)
-    st.subheader(f"{labels[city_id]} · {period}")
     st.caption(f"Overture road network inside the boundary · {totals.road_km:,.2f} km")
     sources = {"Any source": "any", **{provider: provider.lower() for provider in PROVIDER_COLORS}}
     for column, (label, field) in zip(st.columns([1.4, 1, 1, 1]), sources.items()):
@@ -1511,13 +1492,12 @@ def main() -> None:
         selected_classes = st.multiselect(
             "Road classes for all views", ROAD_CLASS_ORDER, key="selected_road_classes",
         )
-    pending_city = st.session_state.pop("open_city_detail", None)
-    if pending_city is not None:
-        st.session_state["coverage_area"] = "City detail"
-        st.session_state["city_detail_id"] = pending_city
+    # Retain the selected city while its widget is hidden in Statewide.
+    if "city_detail_id" in st.session_state:
+        st.session_state["city_detail_id"] = st.session_state["city_detail_id"]
     report_view = st.radio(
-        "Coverage area", ["City overview", "City detail", "Statewide"], horizontal=True,
-        key="coverage_area",
+        "Coverage area", ["Cities", "Statewide"], horizontal=True,
+        key="coverage_view",
     )
     if not CITY_COVERAGE_DB.is_file():
         st.error("The precomputed coverage windows are missing.")
@@ -1527,11 +1507,8 @@ def main() -> None:
         st.info("Select at least one road class to see coverage.")
         return
     road_classes = tuple(name for name in ROAD_CLASS_ORDER if name in selected_classes)
-    if report_view == "City overview":
-        render_city_overview(start_year, end_year, road_classes)
-        return
-    if report_view == "City detail":
-        render_city_coverage(start_year, end_year, road_classes)
+    if report_view == "Cities":
+        render_cities(start_year, end_year, road_classes)
         return
 
     if not STATEWIDE_CSV.is_file() or not ROAD_CLASS_CSV.is_file():

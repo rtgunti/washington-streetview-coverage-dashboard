@@ -40,11 +40,11 @@ same 20-metre tolerance used for the other providers.
 
 ## City coverage
 
-**City overview** opens by default. It reports road coverage across the union of
-all supplied boundaries, counting overlapping road portions once. Sort or search
-the boundary table and select a row to open **City detail**.
-The road-class and imagery-year filters apply to City overview, City detail,
-and Statewide. City map layers are precomputed by road class and capture years.
+**Cities** opens by default with coverage across the union of all supplied
+boundaries, counting overlapping road portions once. Search for a boundary or
+select a row in the sortable table to show its coverage and map on the same page.
+Road-class and imagery-year filters apply to Cities and Statewide.
+City map layers are precomputed by road class and capture years.
 Use the **Imagery years** slider to select an inclusive year range. The same
 range control drives the statewide Explore and Compare tabs. The app reads
 indexed totals, road-class percentages, and compressed
