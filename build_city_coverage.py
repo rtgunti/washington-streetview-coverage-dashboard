@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Precompute dashboard reports from canonical roads and annual coverage flags."""
+"""Precompute city coverage reports and map layers from canonical roads."""
 
 import argparse
+import gzip
 import json
 import sqlite3
 import tempfile
+from contextlib import closing
+from itertools import groupby
+from operator import itemgetter
 from pathlib import Path
 
 import duckdb
@@ -13,7 +17,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import shapely
 from pyproj import CRS, Transformer
-from shapely.geometry import shape
+from shapely.geometry import mapping, shape
 
 
 PROVIDERS = ("mapillary", "kartaview", "srview")
@@ -72,6 +76,7 @@ def clip_roads(roads, polygons, staging):
     schema = pa.schema([
         ("city_id", pa.int32()), ("segment_id", pa.string()),
         ("road_class", pa.string()), ("metres", pa.float64()),
+        ("geometry_wkb", pa.binary()),
     ])
     columns = ["segment_id", "road_class", "segment_length_m", "geometry_wkb"]
     shapely.prepare(polygons)
@@ -88,16 +93,19 @@ def clip_roads(roads, polygons, staging):
                 length = batch["segment_length_m"].to_numpy(zero_copy_only=False)[road].copy()
                 edge = ~shapely.covers(city_polygons, selected)
                 if edge.any():
-                    inside = shapely.length(shapely.intersection(city_polygons[edge], selected[edge]))
+                    clipped = shapely.intersection(city_polygons[edge], selected[edge])
+                    inside = shapely.length(clipped)
                     full = shapely.length(selected[edge])
                     ratio = np.divide(inside, full, out=np.zeros_like(inside), where=full > 0)
                     length[edge] *= np.clip(ratio, 0, 1)
+                    selected[edge] = clipped
                 keep = np.isfinite(length) & (length > 0)
                 writer.write_table(pa.Table.from_arrays([
                     pa.array(city[keep], type=pa.int32()),
                     batch["segment_id"].take(road[keep]).cast(pa.string()),
                     batch["road_class"].take(road[keep]).cast(pa.string()).fill_null("unknown"),
                     pa.array(length[keep]),
+                    pa.array(shapely.to_wkb(selected[keep]), type=pa.binary()),
                 ], schema=schema))
                 matched += int(keep.sum())
             if number % 10 == 0:
@@ -106,7 +114,77 @@ def clip_roads(roads, polygons, staging):
         raise ValueError("No roads intersect the supplied processing boundaries")
 
 
-def aggregate(staging, coverage, database, cities, scratch):
+def encode_geometry(geometry, transform):
+    wgs84 = shapely.transform(geometry, transform.transform, interleaved=False)
+    wgs84 = shapely.transform(wgs84, lambda coordinates: np.round(coordinates, 6))
+    text = json.dumps(mapping(wgs84), separators=(",", ":"), allow_nan=False)
+    return gzip.compress(text.encode(), compresslevel=6, mtime=0)
+
+
+def city_layers(con, staging, out, cities, polygons):
+    transform = Transformer.from_crs(5070, 4326, always_xy=True)
+    out.executescript(
+        """
+        CREATE TABLE city_boundary (
+            city_id INTEGER PRIMARY KEY, geometry BLOB NOT NULL
+        );
+        CREATE TABLE city_map_layer (
+            layer_id INTEGER PRIMARY KEY, geometry BLOB NOT NULL
+        );
+        CREATE TABLE city_map_period (
+            city_id INTEGER NOT NULL, year INTEGER NOT NULL, mode TEXT NOT NULL,
+            provider TEXT NOT NULL, layer_id INTEGER NOT NULL,
+            PRIMARY KEY (city_id, year, mode, provider)
+        ) WITHOUT ROWID;
+        """
+    )
+    out.executemany(
+        "INSERT INTO city_boundary VALUES (?, ?)",
+        ((city[0], encode_geometry(polygon, transform)) for city, polygon in zip(cities, polygons)),
+    )
+    rows = con.execute(
+        """
+        SELECT roads.city_id, masks.mapillary, masks.kartaview, masks.srview, geometry_wkb
+        FROM read_parquet(?) AS roads JOIN masks USING (segment_id)
+        ORDER BY roads.city_id
+        """,
+        [str(staging)],
+    )
+    batches = iter(lambda: rows.fetchmany(20_000), [])
+    for city_id, matches in groupby((row for batch in batches for row in batch), key=itemgetter(0)):
+        records = list(matches)
+        geometries = shapely.from_wkb([row[4] for row in records])
+        # Intersection can produce collections with points. Keep line parts only,
+        # including lines nested in a collection's MultiLineString.
+        parts, indexes = shapely.get_parts(geometries, return_index=True)
+        lines, parents = shapely.get_parts(parts, return_index=True)
+        keep = shapely.get_type_id(lines) == 1
+        lines, indexes = lines[keep], indexes[parents[keep]]
+        for column, provider in enumerate(PROVIDERS, 1):
+            flags = np.array([row[column] or 0 for row in records], dtype=np.uint8)[indexes]
+            active_years = int(np.bitwise_or.reduce(flags, initial=0))
+            if not active_years:
+                continue
+            layer_ids = {}
+            for year in YEARS:
+                bit = 1 << (year - YEARS.start)
+                for mode, mask in (("Annual", bit), ("Cumulative", (bit << 1) - 1)):
+                    mask &= active_years
+                    if not mask:
+                        continue
+                    if mask not in layer_ids:
+                        geometry = shapely.line_merge(shapely.multilinestrings(lines[(flags & mask) != 0]))
+                        layer_ids[mask] = out.execute(
+                            "INSERT INTO city_map_layer (geometry) VALUES (?)",
+                            (encode_geometry(geometry, transform),),
+                        ).lastrowid
+                    out.execute(
+                        "INSERT INTO city_map_period VALUES (?, ?, ?, ?, ?)",
+                        (city_id, year, mode, provider, layer_ids[mask]),
+                    )
+
+
+def aggregate(staging, coverage, database, cities, polygons, scratch):
     paths = [str(coverage / f"{provider}_{year}_segment_coverage.parquet")
              for provider in PROVIDERS for year in YEARS]
     missing = [path for path in paths if not Path(path).is_file()]
@@ -115,8 +193,7 @@ def aggregate(staging, coverage, database, cities, scratch):
     with duckdb.connect(config={"threads": 2, "memory_limit": "800MB", "temp_directory": str(scratch)}) as con:
         con.execute(
             """
-            CREATE TEMP TABLE patterns AS
-            WITH masks AS (
+            CREATE TEMP TABLE masks AS
                 SELECT segment_id,
                        bit_or(1 << (capture_year - 2020)) FILTER (provider = 'Mapillary') AS mapillary,
                        bit_or(1 << (capture_year - 2020)) FILTER (provider = 'KartaView') AS kartaview,
@@ -124,7 +201,12 @@ def aggregate(staging, coverage, database, cities, scratch):
                 FROM read_parquet(?)
                 WHERE coverage_pct > 0
                 GROUP BY segment_id
-            )
+            """,
+            [paths],
+        )
+        con.execute(
+            """
+            CREATE TEMP TABLE patterns AS
             SELECT city_id, road_class, coalesce(mapillary, 0) AS mapillary,
                    coalesce(kartaview, 0) AS kartaview, coalesce(srview, 0) AS srview,
                    sum(metres) AS metres
@@ -132,7 +214,7 @@ def aggregate(staging, coverage, database, cities, scratch):
             LEFT JOIN masks USING (segment_id)
             GROUP BY ALL
             """,
-            [paths, str(staging)],
+            [str(staging)],
         )
         # Both views use the same road measure. Only the set of eligible years changes.
         result = con.execute(
@@ -162,7 +244,7 @@ def aggregate(staging, coverage, database, cities, scratch):
             ORDER BY city_id, year, mode, road_class
             """
         )
-        with sqlite3.connect(database) as out:
+        with closing(sqlite3.connect(database)) as out, out:
             out.executescript(
                 """
                 CREATE TABLE cities (
@@ -182,6 +264,8 @@ def aggregate(staging, coverage, database, cities, scratch):
             out.executemany("INSERT INTO cities VALUES (?, ?, ?, ?)", cities)
             while rows := result.fetchmany(10_000):
                 out.executemany("INSERT INTO coverage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+            print("Building city boundary and provider vector layers", flush=True)
+            city_layers(con, staging, out, cities, polygons)
 
 
 def main():
@@ -198,7 +282,7 @@ def main():
         staged = scratch / "clipped.parquet"
         database = scratch / args.output.name
         clip_roads(args.roads, polygons, staged)
-        aggregate(staged, args.coverage, database, cities, scratch)
+        aggregate(staged, args.coverage, database, cities, polygons, scratch)
         database.replace(args.output)
     print(f"Wrote {args.output} ({args.output.stat().st_size / 1024**2:.1f} MiB)", flush=True)
 

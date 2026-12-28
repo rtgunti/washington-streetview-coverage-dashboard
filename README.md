@@ -41,8 +41,9 @@ same 20-metre tolerance used for the other providers.
 ## City coverage
 
 Choose **City coverage** in the dashboard and select a processing boundary, year,
-and period. The app reads indexed totals and road-class percentages from
-`assets/city_coverage.sqlite`. City, UGA, CDP, and other supplied footprints are
+and period. The app reads indexed totals, road-class percentages, and compressed
+vector layers for the selected boundary and period from `assets/city_coverage.sqlite`.
+City, UGA, CDP, and other supplied footprints are
 reported independently and can overlap.
 
 Rebuild the database offline with DuckDB, PyArrow, Shapely, and PyProj:

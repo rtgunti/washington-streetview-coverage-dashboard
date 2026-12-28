@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+        integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+          integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+  <style>
+    html, body { margin: 0; height: 100%; }
+    #map { height: 100%; border-radius: 8px; background: #edf1ec; }
+    .coverage-control { background: white; padding: 8px 11px; border: 1px solid #c7d0ca;
+      border-radius: 6px; color: #17231f; font: 14px/1.5 system-ui, sans-serif; }
+    .coverage-control label, .coverage-control div { display: flex; align-items: center; gap: 6px; }
+    .coverage-control input { margin: 0; }
+    .swatch { display: inline-block; width: 15px; border-top: 3px solid; }
+  </style>
+</head>
+<body>
+  <div id="map" aria-label="City boundary and street-view coverage map"></div>
+  <script type="application/json" id="city-map-data">__CITY_MAP_DATA__</script>
+  <script>
+    const container = document.getElementById("map");
+    async function decodeGeometry(encoded) {
+      const bytes = Uint8Array.from(atob(encoded), character => character.charCodeAt(0));
+      const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+      return new Response(stream).json();
+    }
+    async function showMap() {
+      const data = JSON.parse(document.getElementById("city-map-data").textContent);
+      const boundaryGeometry = await decodeGeometry(data.boundary);
+      await Promise.all(data.providers.map(async provider => {
+        if (provider.geometry) provider.geometry = await decodeGeometry(provider.geometry);
+      }));
+      const map = L.map(container, {zoomSnap: 0.25, scrollWheelZoom: false});
+      L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+        maxNativeZoom: 19, maxZoom: 20
+      }).addTo(map);
+      const renderer = L.canvas({padding: 0.25});
+      map.createPane("boundary").style.zIndex = "450";
+      const boundary = L.geoJSON(boundaryGeometry, {
+        pane: "boundary", interactive: false,
+        style: {color: "#24312b", weight: 2, fill: false}
+      }).addTo(map);
+      const controls = L.control({position: "topright"});
+      controls.onAdd = () => {
+        const legend = L.DomUtil.create("div", "coverage-control");
+        legend.setAttribute("role", "group");
+        legend.setAttribute("aria-label", "Map layers");
+        L.DomEvent.disableClickPropagation(legend);
+        const addSwatch = (element, colour, name) => {
+          const swatch = L.DomUtil.create("span", "swatch", element);
+          swatch.style.borderColor = colour;
+          element.append(document.createTextNode(name));
+        };
+        addSwatch(L.DomUtil.create("div", "", legend), "#24312b", "Boundary");
+        for (const provider of data.providers) {
+          const label = L.DomUtil.create("label", "", legend);
+          const checkbox = L.DomUtil.create("input", "", label);
+          checkbox.type = "checkbox";
+          checkbox.checked = Boolean(provider.geometry);
+          checkbox.disabled = !provider.geometry;
+          addSwatch(label, provider.color, provider.name + (provider.geometry ? "" : " (none)"));
+          if (provider.geometry) {
+            const layer = L.geoJSON(provider.geometry, {
+              renderer, interactive: false,
+              style: {color: provider.color, weight: 2.4, opacity: 0.85}
+            }).addTo(map);
+            checkbox.addEventListener("change", () => {
+              if (checkbox.checked) map.addLayer(layer);
+              else map.removeLayer(layer);
+            });
+          }
+        }
+        return legend;
+      };
+      controls.addTo(map);
+      const fit = () => map.fitBounds(boundary.getBounds(), {
+        paddingTopLeft: [38, 28],
+        paddingBottomRight: [controls.getContainer().offsetWidth + 20, 28],
+        maxZoom: 17, animate: false
+      });
+      fit();
+      window.addEventListener("resize", () => {
+        map.invalidateSize({pan: false});
+        fit();
+      });
+    }
+    showMap().catch(error => {
+      console.error(error);
+      container.textContent = "The coverage map could not load. Reload to try again.";
+    });
+  </script>
+</body>
+</html>

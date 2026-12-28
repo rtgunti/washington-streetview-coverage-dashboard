@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import sqlite3
@@ -23,6 +24,7 @@ ROAD_CLASS_CSV = DATA_DIR / "coverage_by_year_and_road_class.csv"
 CUMULATIVE_CSV = DATA_DIR / "cumulative_coverage.csv"
 OVERLAP_CSV = DATA_DIR / "cumulative_overlap.csv"
 CITY_COVERAGE_DB = DATA_DIR / "city_coverage.sqlite"
+CITY_MAP_TEMPLATE = SCRIPT_DIR / "city_map.html"
 TRACKS_GPKG = DATA_DIR / "imagery_tracks_by_year.gpkg"
 MAP_COVERAGE_FILES = {
     "Mapillary": DATA_DIR / "mapillary_coverage_2020_2026.fgb",
@@ -1304,6 +1306,51 @@ def load_city_summary(path: Path, version: int, city_id: int, year: int, mode: s
         ).set_index("road_class")
 
 
+@st.cache_data(show_spinner=False, max_entries=16)
+def load_city_map(path: Path, version: int, city_id: int, year: int, mode: str) -> str | None:
+    del version
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as connection:
+        if connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'city_boundary'"
+        ).fetchone() is None:
+            return None
+        boundary = connection.execute(
+            "SELECT geometry FROM city_boundary WHERE city_id = ?", (city_id,)
+        ).fetchone()
+        if boundary is None:
+            return None
+        layers = dict(connection.execute(
+            """SELECT provider, geometry FROM city_map_period JOIN city_map_layer USING (layer_id)
+               WHERE city_id = ? AND year = ? AND mode = ?""",
+            (city_id, year, mode),
+        ))
+    providers = [
+        {
+            "name": provider,
+            "color": color,
+            "geometry": base64.b64encode(layers[provider.lower()]).decode("ascii")
+            if provider.lower() in layers else None,
+        }
+        for provider, color in PROVIDER_COLORS.items()
+    ]
+    return json.dumps(
+        {"boundary": base64.b64encode(boundary[0]).decode("ascii"), "providers": providers},
+        separators=(",", ":"),
+    ).replace("<", "\\u003c")
+
+
+def render_city_map(version: int, city_id: int, year: int, mode: str) -> None:
+    from streamlit.components.v1 import html
+
+    data = load_city_map(CITY_COVERAGE_DB, version, city_id, year, mode)
+    if data is None:
+        st.info("The precomputed city map is unavailable.")
+        return
+    st.subheader("Coverage map")
+    template = CITY_MAP_TEMPLATE.read_text(encoding="utf-8")
+    html(template.replace("__CITY_MAP_DATA__", data), height=510)
+
+
 def render_city_coverage() -> None:
     if not CITY_COVERAGE_DB.is_file():
         st.info("The precomputed city coverage dataset is unavailable.")
@@ -1327,6 +1374,7 @@ def render_city_coverage() -> None:
     summary = load_city_summary(CITY_COVERAGE_DB, version, city_id, year, mode)
     if summary.empty:
         st.info("This boundary contains no road length in the canonical Overture network.")
+        render_city_map(version, city_id, year, mode)
         return
     totals = summary.loc["ALL"]
     period = f"{YEARS[0]}–{year}" if mode == "Cumulative" and year != YEARS[0] else str(year)
@@ -1335,6 +1383,8 @@ def render_city_coverage() -> None:
     sources = {"Any source": "any", **{provider: provider.lower() for provider in PROVIDER_COLORS}}
     for column, (label, field) in zip(st.columns([1.4, 1, 1, 1]), sources.items()):
         column.metric(f"{label} · {totals[f'{field}_km']:,.2f} km", f"{totals[f'{field}_pct']:.2f}%")
+
+    render_city_map(version, city_id, year, mode)
 
     st.subheader("Coverage by road class")
     classes = [road_class for road_class in ROAD_CLASS_ORDER if road_class in summary.index]
