@@ -437,9 +437,15 @@ def combined_class_chart(frame: pd.DataFrame) -> alt.LayerChart:
     return (bars + labels).properties(height=360)
 
 
+OVERLAP_COLORS = {
+    "One source": "#8fc7ba",
+    "Two sources": "#397c6f",
+    "All three": "#17231f",
+    "Neither": "#c8ceca",
+}
+
+
 def overlap_chart(frame: pd.DataFrame) -> alt.VConcatChart:
-    order = ["One source", "Two sources", "All three", "Neither"]
-    colors = ["#8fc7ba", "#397c6f", "#17231f", "#c8ceca"]
     total_road_km = float(frame["road_km"].sum())
     axis_max = total_road_km if total_road_km > 0 else 1.0
     shared_scale = alt.Scale(domain=[0, axis_max], nice=False)
@@ -457,9 +463,9 @@ def overlap_chart(frame: pd.DataFrame) -> alt.VConcatChart:
             color=alt.Color(
                 "availability:N",
                 title=None,
-                sort=order,
-                scale=alt.Scale(domain=order, range=colors),
-                legend=alt.Legend(orient="top", direction="horizontal"),
+                sort=list(OVERLAP_COLORS),
+                scale=alt.Scale(domain=list(OVERLAP_COLORS), range=list(OVERLAP_COLORS.values())),
+                legend=None,
             ),
             order=alt.Order("order:Q"),
             tooltip=[
@@ -1141,10 +1147,7 @@ def render_compare_tab(
         ],
         ignore_index=True,
     )
-    order = {name: index for index, name in enumerate(
-        ["One source", "Two sources", "All three", "Neither"]
-    )}
-    mix["order"] = mix["availability"].map(order)
+    mix["order"] = mix["availability"].map({name: index for index, name in enumerate(OVERLAP_COLORS)})
     mix["share_pct"] = np.where(
         denominator > 0, mix["road_km"] / denominator * 100.0, 0.0
     )
@@ -1164,6 +1167,24 @@ def render_compare_tab(
             column.metric(provider, "Pending")
 
     st.subheader("Number of imagery sources across the selected road network")
+    breakdown = mix.set_index("availability").reindex(OVERLAP_COLORS, fill_value=0)
+    legend_items = []
+    for name, color in OVERLAP_COLORS.items():
+        row = breakdown.loc[name]
+        legend_items.append(
+            '<div><div style="display:flex;align-items:center;gap:.45rem">'
+            f'<span aria-hidden="true" style="width:.75rem;height:.75rem;'
+            f'border-radius:2px;background:{color}"></span>{name}</div>'
+            f'<strong>{row.share_pct:.2f}%</strong> · {row.road_km:,.1f} km</div>'
+        )
+    st.markdown(
+        '<div role="group" aria-label="Coverage breakdown" '
+        'style="display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));'
+        'gap:.65rem 1rem;margin-bottom:.5rem">'
+        + "".join(legend_items)
+        + "</div>",
+        unsafe_allow_html=True,
+    )
     st.altair_chart(overlap_chart(mix), use_container_width=True)
     st.caption(
         "The full bar is the selected road network. Gray shows roads with no imagery "
