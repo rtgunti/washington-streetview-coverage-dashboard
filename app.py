@@ -21,8 +21,6 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 DATA_DIR = SCRIPT_DIR / "assets"
 STATEWIDE_CSV = DATA_DIR / "coverage_by_year_statewide.csv"
 ROAD_CLASS_CSV = DATA_DIR / "coverage_by_year_and_road_class.csv"
-CUMULATIVE_CSV = DATA_DIR / "cumulative_coverage.csv"
-OVERLAP_CSV = DATA_DIR / "cumulative_overlap.csv"
 CITY_COVERAGE_DB = DATA_DIR / "city_coverage.sqlite"
 CITY_MAP_TEMPLATE = SCRIPT_DIR / "city_map.html"
 BASEMAP_STYLE = "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json"
@@ -332,27 +330,6 @@ def annual_chart(frame: pd.DataFrame) -> alt.Chart:
     return lines.properties(height=360)
 
 
-@st.cache_data(show_spinner=False)
-def load_cumulative_coverage(path: str, version: int) -> pd.DataFrame:
-    """Load deployment-ready cumulative coverage summaries."""
-    del version
-    frame = pd.read_csv(path)
-    frame["cutoff_year"] = pd.to_numeric(frame["cutoff_year"]).astype(int)
-    return frame
-
-
-@st.cache_data(max_entries=8, show_spinner=False)
-def load_cumulative_overlap(
-    path: str,
-    version: int,
-    cutoff_year: int,
-) -> pd.DataFrame:
-    """Load provider overlap for one deployment-ready cutoff year."""
-    del version
-    frame = pd.read_csv(path)
-    return frame[pd.to_numeric(frame["cutoff_year"]).eq(int(cutoff_year))].copy()
-
-
 def cumulative_chart(frame: pd.DataFrame) -> alt.Chart:
     providers = list(dict.fromkeys(frame["provider"].astype(str)))
     return (
@@ -366,7 +343,7 @@ def cumulative_chart(frame: pd.DataFrame) -> alt.Chart:
             ),
             y=alt.Y(
                 "touched_pct:Q",
-                title="Cumulative road network touched (%)",
+                title="Road network with imagery (%)",
                 scale=alt.Scale(zero=True),
             ),
             color=alt.Color(
@@ -1020,36 +997,13 @@ def render_covered_roads_map(
 
 
 def render_explore_tab(
-    _statewide: pd.DataFrame,
-    available_years: list[int],
+    start_year: int,
+    end_year: int,
     selected_classes: list[str],
     complete_comparison: bool,
 ) -> None:
-    latest_year = max(available_years)
-    year_col, cumulative_col = st.columns([1.6, 1])
-    focus_year = year_col.select_slider(
-        "Imagery year",
-        options=available_years,
-        value=latest_year,
-        help="Choose the capture year used as the end of the map period.",
-    )
-    cumulative_mode = cumulative_col.toggle(
-        "Cumulative coverage",
-        value=True,
-        key="explore_cumulative_mode",
-        help=(
-            "On: show imagery from 2020 through the selected year. "
-            "Off: show imagery captured only in the selected year."
-        ),
-    )
-    if cumulative_mode:
-        years_to_show = [year for year in available_years if year <= focus_year]
-        time_label = f"2020–{focus_year} cumulative"
-        cumulative_col.caption(f"Showing imagery captured from 2020 through {focus_year}.")
-    else:
-        years_to_show = [focus_year]
-        time_label = str(focus_year)
-        cumulative_col.caption(f"Showing imagery captured in {focus_year} only.")
+    years_to_show = list(range(start_year, end_year + 1))
+    time_label = coverage_period_label(start_year, end_year)
     provider_toggle_cols = st.columns(len(PROVIDER_COLORS))
     providers_to_show = []
     for column, provider in zip(provider_toggle_cols, PROVIDER_COLORS):
@@ -1068,10 +1022,6 @@ def render_explore_tab(
             float(st.session_state.get("radius_km", 5)),
         )
     show_source_tracks = bool(st.session_state.get("show_source_tracks", True))
-    if cumulative_mode:
-        st.caption(
-            "Cumulative mode unions unique road segments touched in any included year."
-        )
     if not complete_comparison:
         st.caption("One or more statewide provider layers are incomplete.")
 
@@ -1145,55 +1095,21 @@ def render_explore_tab(
         )
 
 
-def cumulative_view(
-    cumulative: pd.DataFrame,
-    by_class: pd.DataFrame,
-    selected_classes: list[str],
-) -> tuple[pd.DataFrame, dict[str, float], float]:
-    denominator_by_class = (
-        by_class.loc[~by_class["road_class"].eq("ALL")]
-        .drop_duplicates("road_class")
-        .set_index("road_class")["total_road_km"]
-        .astype(float)
-        .to_dict()
-    )
-    selected_denominator = sum(
-        denominator_by_class.get(road_class, 0.0) for road_class in selected_classes
-    )
-    frame = cumulative[cumulative["road_class"].isin(selected_classes)].copy()
-    frame = (
-        frame.groupby(["provider", "cutoff_year"], as_index=False)
-        .agg(
-            touched_road_km=("touched_road_km", "sum"),
-            segments_touched=("segments_touched", "sum"),
-        )
-    )
-    frame["touched_pct"] = np.where(
-        selected_denominator > 0,
-        frame["touched_road_km"] / selected_denominator * 100.0,
-        0.0,
-    )
-    return frame, denominator_by_class, selected_denominator
-
-
 def render_compare_tab(
-    cumulative: pd.DataFrame,
+    provider_class: pd.DataFrame,
     overlap: pd.DataFrame,
     by_class: pd.DataFrame,
-    available_years: list[int],
     selected_classes: list[str],
-    cutoff_year: int,
 ) -> None:
     if not selected_classes:
         st.info("Select at least one road class in the filter above.")
         return
-    _, denominator_by_class, denominator = cumulative_view(
-        cumulative, by_class, selected_classes
+    denominator_by_class = (
+        by_class.loc[~by_class["road_class"].eq("ALL")]
+        .drop_duplicates("road_class").set_index("road_class")["total_road_km"].to_dict()
     )
-    provider_class = cumulative[
-        cumulative["cutoff_year"].eq(cutoff_year)
-        & cumulative["road_class"].isin(selected_classes)
-    ].copy()
+    denominator = sum(denominator_by_class.get(name, 0.0) for name in selected_classes)
+    provider_class = provider_class[provider_class["road_class"].isin(selected_classes)].copy()
     provider_class["total_road_km"] = provider_class["road_class"].map(
         denominator_by_class
     )
@@ -1253,7 +1169,7 @@ def render_compare_tab(
     st.altair_chart(overlap_chart(mix), use_container_width=True)
     st.caption(
         "Each unique Overture segment is classified by whether one, two, or all three "
-        "imagery sources had coverage by the selected cutoff year."
+        "imagery sources had coverage in the selected period."
     )
     combined_class = (
         selected_overlap.groupby("road_class", as_index=False)
@@ -1281,9 +1197,49 @@ def render_compare_tab(
 
     st.subheader("Provider comparison by road class")
     if provider_class.empty:
-        st.info("No cumulative coverage is available for these classes.")
+        st.info("No coverage is available for these classes.")
     else:
         st.altair_chart(comparison_class_chart(provider_class), use_container_width=True)
+
+
+@st.cache_data(show_spinner=False)
+def load_statewide_window(path: Path, version: int, start_year: int, end_year: int) -> tuple[pd.DataFrame, pd.DataFrame]:
+    del version
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as connection:
+        frame = pd.read_sql_query(
+            "SELECT * FROM statewide_windows WHERE year = ? AND start_year = ?",
+            connection, params=(end_year, start_year),
+        )
+    by_class = frame.groupby("road_class", as_index=False)[
+        [f"{provider.lower()}_km" for provider in PROVIDER_COLORS]
+    ].sum().melt(id_vars="road_class", var_name="provider", value_name="touched_road_km")
+    by_class["provider"] = by_class["provider"].map({
+        f"{provider.lower()}_km": provider for provider in PROVIDER_COLORS
+    })
+    frame["availability"] = frame["sources"].map({1: "One source", 2: "Two sources", 3: "All three"})
+    return by_class, frame
+
+
+def coverage_period_label(start_year: int, end_year: int) -> str:
+    return str(end_year) if start_year == end_year else f"{start_year}–{end_year}"
+
+
+def choose_coverage_period(years: list[int], key: str) -> tuple[int, int]:
+    mode_col, end_col, span_col = st.columns([1.4, 1, 1])
+    mode = mode_col.radio("Coverage period", ["Cumulative", "Annual", "Recent years"],
+                          horizontal=True, key=f"{key}_period")
+    end_year = end_col.selectbox("End year", sorted(years, reverse=True), key=f"{key}_end")
+    start_year = min(years) if mode == "Cumulative" else end_year
+    if mode == "Recent years":
+        durations = list(range(1, end_year - min(years) + 2))
+        count = span_col.selectbox(
+            "Number of years", durations, index=min(2, len(durations) - 1),
+            format_func=lambda value: f"Last {value} {'year' if value == 1 else 'years'}",
+            key=f"{key}_duration",
+        )
+        start_year = end_year - count + 1
+    st.caption(f"Imagery captured in {coverage_period_label(start_year, end_year)} · calendar years inclusive")
+    return start_year, end_year
 
 
 @st.cache_data(show_spinner=False)
@@ -1297,18 +1253,18 @@ def load_city_options(path: Path, version: int) -> pd.DataFrame:
 
 
 @st.cache_data(show_spinner=False, max_entries=128)
-def load_city_summary(path: Path, version: int, city_id: int, year: int, mode: str) -> pd.DataFrame:
+def load_city_summary(path: Path, version: int, city_id: int, start_year: int, end_year: int) -> pd.DataFrame:
     del version
     with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as connection:
         return pd.read_sql_query(
-            "SELECT * FROM coverage WHERE city_id = ? AND year = ? AND mode = ?",
+            "SELECT * FROM coverage WHERE city_id = ? AND year = ? AND start_year = ?",
             connection,
-            params=(city_id, year, mode),
+            params=(city_id, end_year, start_year),
         ).set_index("road_class")
 
 
 @st.cache_data(show_spinner=False, max_entries=16)
-def load_city_map(path: Path, version: int, city_id: int, year: int, mode: str) -> str | None:
+def load_city_map(path: Path, version: int, city_id: int, start_year: int, end_year: int) -> str | None:
     del version
     with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as connection:
         if connection.execute(
@@ -1320,17 +1276,28 @@ def load_city_map(path: Path, version: int, city_id: int, year: int, mode: str) 
         ).fetchone()
         if boundary is None:
             return None
-        layers = dict(connection.execute(
-            """SELECT provider, geometry FROM city_map_period JOIN city_map_layer USING (layer_id)
-               WHERE city_id = ? AND year = ? AND mode = ?""",
-            (city_id, year, mode),
-        ))
+        if start_year in (YEARS[0], end_year):
+            mode = "Annual" if start_year == end_year else "Cumulative"
+            rows = connection.execute(
+                """SELECT provider, geometry FROM city_map_period JOIN city_map_layer USING (layer_id)
+                   WHERE city_id = ? AND year = ? AND mode = ?""",
+                (city_id, end_year, mode),
+            )
+        else:
+            mask = (2 << (end_year - YEARS[0])) - (1 << (start_year - YEARS[0]))
+            rows = connection.execute(
+                """SELECT provider, geometry FROM city_map_year_pattern
+                   WHERE city_id = ? AND (year_mask & ?) != 0 ORDER BY provider, year_mask""",
+                (city_id, mask),
+            )
+        layers: dict[str, list[str]] = {}
+        for provider, geometry in rows:
+            layers.setdefault(provider, []).append(base64.b64encode(geometry).decode("ascii"))
     providers = [
         {
             "name": provider,
             "color": color,
-            "geometry": base64.b64encode(layers[provider.lower()]).decode("ascii")
-            if provider.lower() in layers else None,
+            "geometries": layers.get(provider.lower(), []),
         }
         for provider, color in PROVIDER_COLORS.items()
     ]
@@ -1344,10 +1311,10 @@ def load_city_map(path: Path, version: int, city_id: int, year: int, mode: str) 
     ).replace("<", "\\u003c")
 
 
-def render_city_map(version: int, city_id: int, year: int, mode: str) -> None:
+def render_city_map(version: int, city_id: int, start_year: int, end_year: int) -> None:
     from streamlit.components.v1 import html
 
-    data = load_city_map(CITY_COVERAGE_DB, version, city_id, year, mode)
+    data = load_city_map(CITY_COVERAGE_DB, version, city_id, start_year, end_year)
     if data is None:
         st.info("The precomputed city map is unavailable.")
         return
@@ -1366,30 +1333,28 @@ def render_city_coverage() -> None:
         row.Index: f"{row.name} · {row.kind}"
         for row in cities.itertuples()
     }
-    boundary_col, year_col, mode_col = st.columns([2, 1, 1])
-    city_id = boundary_col.selectbox(
+    city_id = st.selectbox(
         "City or processing boundary", list(labels),
         index=None, placeholder="Search for a city", format_func=labels.__getitem__,
     )
-    year = year_col.selectbox("Imagery year", list(reversed(YEARS)), key="city_year")
-    mode = mode_col.radio("Period", ["Cumulative", "Annual"], horizontal=True, key="city_period")
+    start_year, end_year = choose_coverage_period(YEARS, "city")
     if city_id is None:
         st.info("Choose a city or processing boundary to see its coverage.")
         return
-    summary = load_city_summary(CITY_COVERAGE_DB, version, city_id, year, mode)
+    summary = load_city_summary(CITY_COVERAGE_DB, version, city_id, start_year, end_year)
     if summary.empty:
         st.info("This boundary contains no road length in the canonical Overture network.")
-        render_city_map(version, city_id, year, mode)
+        render_city_map(version, city_id, start_year, end_year)
         return
     totals = summary.loc["ALL"]
-    period = f"{YEARS[0]}–{year}" if mode == "Cumulative" and year != YEARS[0] else str(year)
+    period = coverage_period_label(start_year, end_year)
     st.subheader(f"{labels[city_id]} · {period}")
     st.caption(f"Overture road network inside the boundary · {totals.road_km:,.2f} km")
     sources = {"Any source": "any", **{provider: provider.lower() for provider in PROVIDER_COLORS}}
     for column, (label, field) in zip(st.columns([1.4, 1, 1, 1]), sources.items()):
         column.metric(f"{label} · {totals[f'{field}_km']:,.2f} km", f"{totals[f'{field}_pct']:.2f}%")
 
-    render_city_map(version, city_id, year, mode)
+    render_city_map(version, city_id, start_year, end_year)
 
     st.subheader("Coverage by road class")
     classes = [road_class for road_class in ROAD_CLASS_ORDER if road_class in summary.index]
@@ -1507,50 +1472,37 @@ def main() -> None:
     )
     st.caption(f"Road network in view: {selection_name} · {selected_road_km:,.0f} km")
 
-    if not CUMULATIVE_CSV.is_file() or not OVERLAP_CSV.is_file():
-        st.error("The packaged cumulative comparison tables are missing.")
+    if not CITY_COVERAGE_DB.is_file():
+        st.error("The precomputed coverage windows are missing.")
         st.stop()
-    cumulative = load_cumulative_coverage(
-        str(CUMULATIVE_CSV), file_version(CUMULATIVE_CSV)
+    start_year, end_year = choose_coverage_period(available_years, "statewide")
+    provider_class, overlap = load_statewide_window(
+        CITY_COVERAGE_DB, file_version(CITY_COVERAGE_DB), start_year, end_year
     )
 
     st.markdown('<div class="section-rule"></div>', unsafe_allow_html=True)
     explore_tab, compare_tab = st.tabs(["Explore", "Compare"])
     with explore_tab:
         render_explore_tab(
-            statewide,
-            available_years,
+            start_year,
+            end_year,
             selected_classes,
             complete_comparison,
         )
     with compare_tab:
-        compare_year = st.select_slider(
-            "Compare coverage through year",
-            options=available_years,
-            value=max(available_years),
-            key="compare_cutoff_year",
-        )
-        overlap = load_cumulative_overlap(
-            str(OVERLAP_CSV),
-            file_version(OVERLAP_CSV),
-            compare_year,
-        )
         render_compare_tab(
-            cumulative,
+            provider_class,
             overlap,
             by_class,
-            available_years,
             selected_classes,
-            compare_year,
         )
 
     st.markdown('<div class="section-rule"></div>', unsafe_allow_html=True)
     st.markdown(
         """
         <div class="method-note">
-        <strong>How to read this dashboard.</strong> Cumulative views and Compare
-        count each canonical road segment once, beginning with the first year in
-        which a provider touches it. Coverage indicates imagery availability—not
+        <strong>How to read this dashboard.</strong> Compare counts each canonical road
+        segment once if imagery touches it in the selected years. Coverage indicates imagery availability—not
         image quality, field of view, or current accessibility. KartaView tracks
         and SRView stations are reconstructed as tracks; gaps greater than 100
         metres are not joined. SRView points without capture timestamps are

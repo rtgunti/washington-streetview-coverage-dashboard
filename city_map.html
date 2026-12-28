@@ -31,7 +31,7 @@
       const data = JSON.parse(document.getElementById("city-map-data").textContent);
       const boundaryGeometry = await decodeGeometry(data.boundary);
       await Promise.all(data.providers.map(async provider => {
-        if (provider.geometry) provider.geometry = await decodeGeometry(provider.geometry);
+        provider.geometries = await Promise.all(provider.geometries.map(decodeGeometry));
       }));
       const bounds = new maplibregl.LngLatBounds();
       const polygons = boundaryGeometry.type === "Polygon"
@@ -53,8 +53,9 @@
         element.append(swatch, document.createTextNode(name));
         legend.append(element);
       }
-      function addLine(id, geometry, color, width, opacity) {
-        map.addSource(id, {type: "geojson", data: {type: "Feature", geometry, properties: {}}});
+      function addLine(id, geometries, color, width, opacity) {
+        const features = geometries.map(geometry => ({type: "Feature", geometry, properties: {}}));
+        map.addSource(id, {type: "geojson", data: {type: "FeatureCollection", features}});
         map.addLayer({
           id, source: id, type: "line",
           layout: {"line-join": "round", "line-cap": "round"},
@@ -72,18 +73,19 @@
           const label = document.createElement("label");
           const checkbox = document.createElement("input");
           checkbox.type = "checkbox";
-          checkbox.checked = Boolean(provider.geometry);
-          checkbox.disabled = !provider.geometry;
+          const hasCoverage = provider.geometries.length > 0;
+          checkbox.checked = hasCoverage;
+          checkbox.disabled = !hasCoverage;
           label.append(checkbox);
-          addSwatch(label, provider.color, provider.name + (provider.geometry ? "" : " (none)"));
-          if (provider.geometry) {
-            addLine(id, provider.geometry, provider.color, 2.4, 0.85);
+          addSwatch(label, provider.color, provider.name + (hasCoverage ? "" : " (none)"));
+          if (hasCoverage) {
+            addLine(id, provider.geometries, provider.color, 2.4, 0.85);
             checkbox.addEventListener("change", () => {
               map.setLayoutProperty(id, "visibility", checkbox.checked ? "visible" : "none");
             });
           }
         }
-        addLine("city-boundary", boundaryGeometry, "#24312b", 2, 1);
+        addLine("city-boundary", [boundaryGeometry], "#24312b", 2, 1);
         legend.hidden = false;
         fit();
       });

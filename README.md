@@ -41,7 +41,9 @@ same 20-metre tolerance used for the other providers.
 ## City coverage
 
 Choose **City coverage** in the dashboard and select a processing boundary, year,
-and period. The app reads indexed totals, road-class percentages, and compressed
+and period. **Recent years** selects an inclusive window ending in the chosen
+calendar year. The same period control drives the statewide Explore and Compare
+tabs. The app reads indexed totals, road-class percentages, and compressed
 vector layers for the selected boundary and period from `assets/city_coverage.sqlite`.
 City, UGA, CDP, and other supplied footprints are
 reported independently and can overlap.
@@ -57,5 +59,5 @@ python build_city_coverage.py \
 
 The builder clips each canonical road segment to each processing boundary and
 counts its in-boundary length when the segment has a positive coverage match
-in the selected period. Annual and cumulative city values both use this
-touched-segment measure. Any-source coverage counts each segment once.
+in the selected period. All 28 year windows use this touched-segment measure.
+Any-source coverage counts each segment once.

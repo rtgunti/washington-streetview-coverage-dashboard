@@ -136,6 +136,10 @@ def city_layers(con, staging, out, cities, polygons):
             provider TEXT NOT NULL, layer_id INTEGER NOT NULL,
             PRIMARY KEY (city_id, year, mode, provider)
         ) WITHOUT ROWID;
+        CREATE TABLE city_map_year_pattern (
+            city_id INTEGER NOT NULL, provider TEXT NOT NULL, year_mask INTEGER NOT NULL,
+            geometry BLOB NOT NULL, PRIMARY KEY (city_id, provider, year_mask)
+        ) WITHOUT ROWID;
         """
     )
     out.executemany(
@@ -165,6 +169,12 @@ def city_layers(con, staging, out, cities, polygons):
             active_years = int(np.bitwise_or.reduce(flags, initial=0))
             if not active_years:
                 continue
+            for pattern in np.unique(flags[flags != 0]):
+                geometry = shapely.line_merge(shapely.multilinestrings(lines[flags == pattern]))
+                out.execute(
+                    "INSERT INTO city_map_year_pattern VALUES (?, ?, ?, ?)",
+                    (city_id, provider, int(pattern), encode_geometry(geometry, transform)),
+                )
             layer_ids = {}
             for year in YEARS:
                 bit = 1 << (year - YEARS.start)
@@ -197,7 +207,9 @@ def aggregate(staging, coverage, database, cities, polygons, scratch):
                 SELECT segment_id,
                        bit_or(1 << (capture_year - 2020)) FILTER (provider = 'Mapillary') AS mapillary,
                        bit_or(1 << (capture_year - 2020)) FILTER (provider = 'KartaView') AS kartaview,
-                       bit_or(1 << (capture_year - 2020)) FILTER (provider = 'SRView') AS srview
+                       bit_or(1 << (capture_year - 2020)) FILTER (provider = 'SRView') AS srview,
+                       any_value(road_class) AS source_road_class,
+                       max(segment_length_m) AS segment_length_m
                 FROM read_parquet(?)
                 WHERE coverage_pct > 0
                 GROUP BY segment_id
@@ -216,17 +228,18 @@ def aggregate(staging, coverage, database, cities, polygons, scratch):
             """,
             [str(staging)],
         )
-        # Both views use the same road measure. Only the set of eligible years changes.
+        con.execute("""
+            CREATE TEMP TABLE periods AS
+            SELECT start_year, year,
+                   ((2 << (year - 2020)) - (1 << (start_year - 2020))) AS year_mask
+            FROM range(2020, 2027) AS starts(start_year)
+            CROSS JOIN range(2020, 2027) AS ends(year)
+            WHERE start_year <= year
+        """)
         result = con.execute(
             """
-            WITH periods AS (
-                SELECT year, mode,
-                       CASE WHEN mode = 'Annual' THEN 1 << (year - 2020)
-                            ELSE (2 << (year - 2020)) - 1 END AS year_mask
-                FROM range(2020, 2027) AS years(year)
-                CROSS JOIN (VALUES ('Annual'), ('Cumulative')) AS modes(mode)
-            ), totals AS (
-                SELECT city_id, year, mode, coalesce(road_class, 'ALL') AS road_class,
+            WITH totals AS (
+                SELECT city_id, year, start_year, coalesce(road_class, 'ALL') AS road_class,
                        sum(metres) AS road_m,
                        sum(CASE WHEN ((mapillary | kartaview | srview) & year_mask) != 0
                                 THEN metres ELSE 0 END) AS any_m,
@@ -234,14 +247,14 @@ def aggregate(staging, coverage, database, cities, polygons, scratch):
                        sum(CASE WHEN (kartaview & year_mask) != 0 THEN metres ELSE 0 END) AS kartaview_m,
                        sum(CASE WHEN (srview & year_mask) != 0 THEN metres ELSE 0 END) AS srview_m
                 FROM patterns CROSS JOIN periods
-                GROUP BY GROUPING SETS ((city_id, year, mode, road_class), (city_id, year, mode))
+                GROUP BY GROUPING SETS ((city_id, year, start_year, road_class), (city_id, year, start_year))
             )
-            SELECT city_id, year, mode, road_class, road_m / 1000,
+            SELECT city_id, year, start_year, road_class, road_m / 1000,
                    any_m / 1000, mapillary_m / 1000, kartaview_m / 1000, srview_m / 1000,
                    100 * any_m / road_m, 100 * mapillary_m / road_m,
                    100 * kartaview_m / road_m, 100 * srview_m / road_m
             FROM totals
-            ORDER BY city_id, year, mode, road_class
+            ORDER BY city_id, year, start_year, road_class
             """
         )
         with closing(sqlite3.connect(database)) as out, out:
@@ -252,18 +265,44 @@ def aggregate(staging, coverage, database, cities, polygons, scratch):
                     name TEXT NOT NULL, kind TEXT NOT NULL
                 );
                 CREATE TABLE coverage (
-                    city_id INTEGER NOT NULL, year INTEGER NOT NULL, mode TEXT NOT NULL,
+                    city_id INTEGER NOT NULL, year INTEGER NOT NULL, start_year INTEGER NOT NULL,
                     road_class TEXT NOT NULL, road_km REAL NOT NULL, any_km REAL NOT NULL,
                     mapillary_km REAL NOT NULL, kartaview_km REAL NOT NULL, srview_km REAL NOT NULL,
                     any_pct REAL NOT NULL, mapillary_pct REAL NOT NULL,
                     kartaview_pct REAL NOT NULL, srview_pct REAL NOT NULL,
-                    PRIMARY KEY (city_id, year, mode, road_class)
+                    PRIMARY KEY (city_id, year, start_year, road_class)
+                ) WITHOUT ROWID;
+                CREATE TABLE statewide_windows (
+                    year INTEGER NOT NULL, start_year INTEGER NOT NULL, road_class TEXT NOT NULL,
+                    sources INTEGER NOT NULL, road_km REAL NOT NULL, segments INTEGER NOT NULL,
+                    mapillary_km REAL NOT NULL, kartaview_km REAL NOT NULL, srview_km REAL NOT NULL,
+                    PRIMARY KEY (year, start_year, road_class, sources)
                 ) WITHOUT ROWID;
                 """
             )
             out.executemany("INSERT INTO cities VALUES (?, ?, ?, ?)", cities)
             while rows := result.fetchmany(10_000):
                 out.executemany("INSERT INTO coverage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+            statewide = con.execute("""
+                WITH grouped AS (
+                    SELECT coalesce(source_road_class, 'unknown') AS road_class,
+                           coalesce(mapillary, 0) AS mapillary, coalesce(kartaview, 0) AS kartaview,
+                           coalesce(srview, 0) AS srview, sum(segment_length_m) / 1000 AS km,
+                           count(*) AS segments
+                    FROM masks GROUP BY ALL
+                ), active AS (
+                    SELECT year, start_year, road_class, km, segments,
+                           ((mapillary & year_mask) != 0)::INTEGER AS m,
+                           ((kartaview & year_mask) != 0)::INTEGER AS k,
+                           ((srview & year_mask) != 0)::INTEGER AS s
+                    FROM grouped CROSS JOIN periods
+                )
+                SELECT year, start_year, road_class, m+k+s AS sources, sum(km), sum(segments)::BIGINT,
+                       sum(m*km), sum(k*km), sum(s*km)
+                FROM active WHERE m+k+s > 0 GROUP BY year, start_year, road_class, sources
+            """)
+            out.executemany("INSERT INTO statewide_windows VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            statewide.fetchall())
             print("Building city boundary and provider vector layers", flush=True)
             city_layers(con, staging, out, cities, polygons)
 
