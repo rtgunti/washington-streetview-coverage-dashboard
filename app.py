@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -21,6 +22,7 @@ STATEWIDE_CSV = DATA_DIR / "coverage_by_year_statewide.csv"
 ROAD_CLASS_CSV = DATA_DIR / "coverage_by_year_and_road_class.csv"
 CUMULATIVE_CSV = DATA_DIR / "cumulative_coverage.csv"
 OVERLAP_CSV = DATA_DIR / "cumulative_overlap.csv"
+CITY_COVERAGE_DB = DATA_DIR / "city_coverage.sqlite"
 TRACKS_GPKG = DATA_DIR / "imagery_tracks_by_year.gpkg"
 MAP_COVERAGE_FILES = {
     "Mapillary": DATA_DIR / "mapillary_coverage_2020_2026.fgb",
@@ -1281,6 +1283,83 @@ def render_compare_tab(
         st.altair_chart(comparison_class_chart(provider_class), use_container_width=True)
 
 
+@st.cache_data(show_spinner=False)
+def load_city_options(path: Path, version: int) -> pd.DataFrame:
+    del version
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as connection:
+        return pd.read_sql_query(
+            "SELECT city_id, name, kind FROM cities ORDER BY name, kind, slug",
+            connection,
+        ).set_index("city_id")
+
+
+@st.cache_data(show_spinner=False, max_entries=128)
+def load_city_summary(path: Path, version: int, city_id: int, year: int, mode: str) -> pd.DataFrame:
+    del version
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as connection:
+        return pd.read_sql_query(
+            "SELECT * FROM coverage WHERE city_id = ? AND year = ? AND mode = ?",
+            connection,
+            params=(city_id, year, mode),
+        ).set_index("road_class")
+
+
+def render_city_coverage() -> None:
+    if not CITY_COVERAGE_DB.is_file():
+        st.info("The precomputed city coverage dataset is unavailable.")
+        return
+    version = file_version(CITY_COVERAGE_DB)
+    cities = load_city_options(CITY_COVERAGE_DB, version)
+    labels = {
+        row.Index: f"{row.name} · {row.kind}"
+        for row in cities.itertuples()
+    }
+    boundary_col, year_col, mode_col = st.columns([2, 1, 1])
+    city_id = boundary_col.selectbox(
+        "City or processing boundary", list(labels),
+        index=None, placeholder="Search for a city", format_func=labels.__getitem__,
+    )
+    year = year_col.selectbox("Imagery year", list(reversed(YEARS)), key="city_year")
+    mode = mode_col.radio("Period", ["Cumulative", "Annual"], horizontal=True, key="city_period")
+    if city_id is None:
+        st.info("Choose a city or processing boundary to see its coverage.")
+        return
+    summary = load_city_summary(CITY_COVERAGE_DB, version, city_id, year, mode)
+    if summary.empty:
+        st.info("This boundary contains no road length in the canonical Overture network.")
+        return
+    totals = summary.loc["ALL"]
+    period = f"{YEARS[0]}–{year}" if mode == "Cumulative" and year != YEARS[0] else str(year)
+    st.subheader(f"{labels[city_id]} · {period}")
+    st.caption(f"Overture road network inside the boundary · {totals.road_km:,.2f} km")
+    sources = {"Any source": "any", **{provider: provider.lower() for provider in PROVIDER_COLORS}}
+    for column, (label, field) in zip(st.columns([1.4, 1, 1, 1]), sources.items()):
+        column.metric(f"{label} · {totals[f'{field}_km']:,.2f} km", f"{totals[f'{field}_pct']:.2f}%")
+
+    st.subheader("Coverage by road class")
+    classes = [road_class for road_class in ROAD_CLASS_ORDER if road_class in summary.index]
+    classes.extend(sorted(set(summary.index) - set(classes) - {"ALL"}))
+    table = summary.loc[classes, ["road_km", *(f"{field}_pct" for field in sources.values())]]
+    table.index = table.index.str.replace("_", " ").str.title()
+    st.dataframe(
+        table.reset_index(names="Road class"),
+        hide_index=True,
+        use_container_width=True,
+        column_config={
+            "road_km": st.column_config.NumberColumn("Road network (km)", format="%.2f"),
+            **{
+                f"{field}_pct": st.column_config.NumberColumn(label, format="%.2f%%")
+                for label, field in sources.items()
+            },
+        },
+    )
+    st.caption(
+        "Coverage uses the in-boundary length of Overture segments touched by imagery during "
+        "the selected period. Any source counts each segment once. Undated SRView points "
+        "are assigned to 2023."
+    )
+
+
 def main() -> None:
     if not STATEWIDE_CSV.is_file() or not ROAD_CLASS_CSV.is_file():
         st.error("Annual coverage CSVs are not available yet.")
@@ -1322,6 +1401,13 @@ def main() -> None:
         f'<span class="status-chip">Analysis snapshot · {latest_data_time()}</span>',
         unsafe_allow_html=True,
     )
+    report_view = st.radio(
+        "Coverage area", ["Statewide", "City coverage"], horizontal=True,
+        key="coverage_area",
+    )
+    if report_view == "City coverage":
+        render_city_coverage()
+        return
     if not complete_comparison:
         st.warning("One or more provider datasets are incomplete; comparison results may be partial.")
 

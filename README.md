@@ -37,3 +37,24 @@ coordinates from 2022 and 2023. For this analysis, 96,437 points without capture
 timestamps are assigned to 2023. SRView stations are joined only across gaps of
 100 metres or less and matched to the same Overture road denominator with the
 same 20-metre tolerance used for the other providers.
+
+## City coverage
+
+Choose **City coverage** in the dashboard and select a processing boundary, year,
+and period. The app reads indexed totals and road-class percentages from
+`assets/city_coverage.sqlite`. City, UGA, CDP, and other supplied footprints are
+reported independently and can overlap.
+
+Rebuild the database offline with DuckDB, PyArrow, Shapely, and PyProj:
+
+```bash
+python build_city_coverage.py \
+  --boundaries /path/to/gs_wsp_pg_ai_inputs \
+  --roads /path/to/washington_road_segments.parquet \
+  --coverage /path/to/segment_coverage
+```
+
+The builder clips each canonical road segment to each processing boundary and
+counts its in-boundary length when the segment has a positive coverage match
+in the selected period. Annual and cumulative city values both use this
+touched-segment measure. Any-source coverage counts each segment once.
