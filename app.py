@@ -1225,20 +1225,19 @@ def coverage_period_label(start_year: int, end_year: int) -> str:
 
 
 def choose_coverage_period(years: list[int], key: str) -> tuple[int, int]:
-    mode_col, end_col, span_col = st.columns([1.4, 1, 1])
-    mode = mode_col.radio("Coverage period", ["Cumulative", "Annual", "Recent years"],
-                          horizontal=True, key=f"{key}_period")
-    end_year = end_col.selectbox("End year", sorted(years, reverse=True), key=f"{key}_end")
-    start_year = min(years) if mode == "Cumulative" else end_year
-    if mode == "Recent years":
-        durations = list(range(1, end_year - min(years) + 2))
-        count = span_col.selectbox(
-            "Number of years", durations, index=min(2, len(durations) - 1),
-            format_func=lambda value: f"Last {value} {'year' if value == 1 else 'years'}",
-            key=f"{key}_duration",
+    first_year, last_year = min(years), max(years)
+    start_year, end_year = first_year, last_year
+    if first_year != last_year:
+        start_year, end_year = st.slider(
+            "Imagery years",
+            min_value=first_year,
+            max_value=last_year,
+            value=(first_year, last_year),
+            format="%d",
+            key=f"{key}_year_range",
+            help="Both endpoints are included. Set them to the same year for annual coverage.",
         )
-        start_year = end_year - count + 1
-    st.caption(f"Imagery captured in {coverage_period_label(start_year, end_year)} · calendar years inclusive")
+    st.caption(f"Imagery captured in {coverage_period_label(start_year, end_year)}")
     return start_year, end_year
 
 

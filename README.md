@@ -40,10 +40,10 @@ same 20-metre tolerance used for the other providers.
 
 ## City coverage
 
-Choose **City coverage** in the dashboard and select a processing boundary, year,
-and period. **Recent years** selects an inclusive window ending in the chosen
-calendar year. The same period control drives the statewide Explore and Compare
-tabs. The app reads indexed totals, road-class percentages, and compressed
+Choose **City coverage** in the dashboard and select a processing boundary.
+Use the **Imagery years** slider to select an inclusive year range. The same
+range control drives the statewide Explore and Compare tabs. The app reads
+indexed totals, road-class percentages, and compressed
 vector layers for the selected boundary and period from `assets/city_coverage.sqlite`.
 City, UGA, CDP, and other supplied footprints are
 reported independently and can overlap.
