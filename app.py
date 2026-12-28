@@ -25,6 +25,7 @@ CUMULATIVE_CSV = DATA_DIR / "cumulative_coverage.csv"
 OVERLAP_CSV = DATA_DIR / "cumulative_overlap.csv"
 CITY_COVERAGE_DB = DATA_DIR / "city_coverage.sqlite"
 CITY_MAP_TEMPLATE = SCRIPT_DIR / "city_map.html"
+BASEMAP_STYLE = "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json"
 TRACKS_GPKG = DATA_DIR / "imagery_tracks_by_year.gpkg"
 MAP_COVERAGE_FILES = {
     "Mapillary": DATA_DIR / "mapillary_coverage_2020_2026.fgb",
@@ -945,7 +946,7 @@ def render_covered_roads_map(
         deck = pdk.Deck(
             layers=layers,
             initial_view_state=view,
-            map_style="light",
+            map_style=BASEMAP_STYLE,
             tooltip={
                 "text": "{provider}\n{layer_type}\n"
                 "{imagery_type}{road_class}\n{coverage_bucket}"
@@ -1334,7 +1335,11 @@ def load_city_map(path: Path, version: int, city_id: int, year: int, mode: str) 
         for provider, color in PROVIDER_COLORS.items()
     ]
     return json.dumps(
-        {"boundary": base64.b64encode(boundary[0]).decode("ascii"), "providers": providers},
+        {
+            "basemap": BASEMAP_STYLE,
+            "boundary": base64.b64encode(boundary[0]).decode("ascii"),
+            "providers": providers,
+        },
         separators=(",", ":"),
     ).replace("<", "\\u003c")
 

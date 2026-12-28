@@ -3,13 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
-        integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
-          integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@3.6.2/dist/maplibre-gl.css">
+  <script src="https://cdn.jsdelivr.net/npm/maplibre-gl@3.6.2/dist/maplibre-gl.js"></script>
   <style>
     html, body { margin: 0; height: 100%; }
     #map { height: 100%; border-radius: 8px; background: #edf1ec; }
+    #map-layers { position: absolute; top: 10px; right: 10px; }
     .coverage-control { background: white; padding: 8px 11px; border: 1px solid #c7d0ca;
       border-radius: 6px; color: #17231f; font: 14px/1.5 system-ui, sans-serif; }
     .coverage-control label, .coverage-control div { display: flex; align-items: center; gap: 6px; }
@@ -19,6 +18,7 @@
 </head>
 <body>
   <div id="map" aria-label="City boundary and street-view coverage map"></div>
+  <div id="map-layers" class="coverage-control" role="group" aria-label="Map layers" hidden></div>
   <script type="application/json" id="city-map-data">__CITY_MAP_DATA__</script>
   <script>
     const container = document.getElementById("map");
@@ -33,58 +33,63 @@
       await Promise.all(data.providers.map(async provider => {
         if (provider.geometry) provider.geometry = await decodeGeometry(provider.geometry);
       }));
-      const map = L.map(container, {zoomSnap: 0.25, scrollWheelZoom: false});
-      L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
-        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-        maxNativeZoom: 19, maxZoom: 20
-      }).addTo(map);
-      const renderer = L.canvas({padding: 0.25});
-      map.createPane("boundary").style.zIndex = "450";
-      const boundary = L.geoJSON(boundaryGeometry, {
-        pane: "boundary", interactive: false,
-        style: {color: "#24312b", weight: 2, fill: false}
-      }).addTo(map);
-      const controls = L.control({position: "topright"});
-      controls.onAdd = () => {
-        const legend = L.DomUtil.create("div", "coverage-control");
-        legend.setAttribute("role", "group");
-        legend.setAttribute("aria-label", "Map layers");
-        L.DomEvent.disableClickPropagation(legend);
-        const addSwatch = (element, colour, name) => {
-          const swatch = L.DomUtil.create("span", "swatch", element);
-          swatch.style.borderColor = colour;
-          element.append(document.createTextNode(name));
-        };
-        addSwatch(L.DomUtil.create("div", "", legend), "#24312b", "Boundary");
+      const bounds = new maplibregl.LngLatBounds();
+      const polygons = boundaryGeometry.type === "Polygon"
+        ? [boundaryGeometry.coordinates] : boundaryGeometry.coordinates;
+      for (const [outerRing] of polygons) {
+        for (const [lon, lat] of outerRing) bounds.extend([lon, lat]);
+      }
+      const map = new maplibregl.Map({
+        container, style: data.basemap, center: bounds.getCenter(),
+        scrollZoom: false, dragRotate: false, pitchWithRotate: false
+      });
+      map.on("error", event => console.error(event.error));
+      map.addControl(new maplibregl.NavigationControl({showCompass: false}), "top-left");
+      const legend = document.getElementById("map-layers");
+      function addSwatch(element, colour, name) {
+        const swatch = document.createElement("span");
+        swatch.className = "swatch";
+        swatch.style.borderColor = colour;
+        element.append(swatch, document.createTextNode(name));
+        legend.append(element);
+      }
+      function addLine(id, geometry, color, width, opacity) {
+        map.addSource(id, {type: "geojson", data: {type: "Feature", geometry, properties: {}}});
+        map.addLayer({
+          id, source: id, type: "line",
+          layout: {"line-join": "round", "line-cap": "round"},
+          paint: {"line-color": color, "line-width": width, "line-opacity": opacity}
+        });
+      }
+      const fit = () => map.fitBounds(bounds, {
+        padding: {left: 38, top: 28, right: legend.offsetWidth + 20, bottom: 28},
+        maxZoom: 17, duration: 0
+      });
+      map.once("style.load", () => {
+        addSwatch(document.createElement("div"), "#24312b", "Boundary");
         for (const provider of data.providers) {
-          const label = L.DomUtil.create("label", "", legend);
-          const checkbox = L.DomUtil.create("input", "", label);
+          const id = "coverage-" + provider.name.toLowerCase();
+          const label = document.createElement("label");
+          const checkbox = document.createElement("input");
           checkbox.type = "checkbox";
           checkbox.checked = Boolean(provider.geometry);
           checkbox.disabled = !provider.geometry;
+          label.append(checkbox);
           addSwatch(label, provider.color, provider.name + (provider.geometry ? "" : " (none)"));
           if (provider.geometry) {
-            const layer = L.geoJSON(provider.geometry, {
-              renderer, interactive: false,
-              style: {color: provider.color, weight: 2.4, opacity: 0.85}
-            }).addTo(map);
+            addLine(id, provider.geometry, provider.color, 2.4, 0.85);
             checkbox.addEventListener("change", () => {
-              if (checkbox.checked) map.addLayer(layer);
-              else map.removeLayer(layer);
+              map.setLayoutProperty(id, "visibility", checkbox.checked ? "visible" : "none");
             });
           }
         }
-        return legend;
-      };
-      controls.addTo(map);
-      const fit = () => map.fitBounds(boundary.getBounds(), {
-        paddingTopLeft: [38, 28],
-        paddingBottomRight: [controls.getContainer().offsetWidth + 20, 28],
-        maxZoom: 17, animate: false
+        addLine("city-boundary", boundaryGeometry, "#24312b", 2, 1);
+        legend.hidden = false;
+        fit();
       });
       fit();
       window.addEventListener("resize", () => {
-        map.invalidateSize({pan: false});
+        map.resize();
         fit();
       });
     }
