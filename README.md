@@ -40,7 +40,9 @@ same 20-metre tolerance used for the other providers.
 
 ## City coverage
 
-Choose **City coverage** in the dashboard and select a processing boundary.
+**City overview** opens by default. It reports road coverage across the union of
+all supplied boundaries, counting overlapping road portions once. Sort or search
+the boundary table and select a row to open **City detail**.
 Use the **Imagery years** slider to select an inclusive year range. The same
 range control drives the statewide Explore and Compare tabs. The app reads
 indexed totals, road-class percentages, and compressed

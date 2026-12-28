@@ -22,6 +22,7 @@ from shapely.geometry import mapping, shape
 
 PROVIDERS = ("mapillary", "kartaview", "srview")
 YEARS = range(2020, 2027)
+OVERVIEW_ID = -1
 BOUNDARY_TYPES = (
     ("_city_plus", "City Plus"),
     ("_city", "City"),
@@ -79,17 +80,21 @@ def clip_roads(roads, polygons, staging):
         ("geometry_wkb", pa.binary()),
     ])
     columns = ["segment_id", "road_class", "segment_length_m", "geometry_wkb"]
-    shapely.prepare(polygons)
+    # The dissolved polygon parts have disjoint interiors. Clip against each part
+    # individually so the spatial index can skip roads outside the footprints.
+    footprint = np.asarray(list(polygon_parts(shapely.union_all(polygons))), dtype=object)
+    clip_polygons = np.concatenate((polygons, footprint))
+    shapely.prepare(clip_polygons)
     matched = 0
     with pq.ParquetWriter(staging, schema, compression="zstd") as writer:
         for number, batch in enumerate(
             pq.ParquetFile(roads).iter_batches(batch_size=100_000, columns=columns), start=1
         ):
             lines = shapely.from_wkb(batch["geometry_wkb"].to_numpy(zero_copy_only=False))
-            city, road = shapely.STRtree(lines).query(polygons, predicate="intersects")
+            city, road = shapely.STRtree(lines).query(clip_polygons, predicate="intersects")
             if len(road):
                 selected = lines[road]
-                city_polygons = polygons[city]
+                city_polygons = clip_polygons[city]
                 length = batch["segment_length_m"].to_numpy(zero_copy_only=False)[road].copy()
                 edge = ~shapely.covers(city_polygons, selected)
                 if edge.any():
@@ -100,6 +105,9 @@ def clip_roads(roads, polygons, staging):
                     length[edge] *= np.clip(ratio, 0, 1)
                     selected[edge] = clipped
                 keep = np.isfinite(length) & (length > 0)
+                overview = city >= len(polygons)
+                city[overview] = OVERVIEW_ID
+                selected[overview] = None
                 writer.write_table(pa.Table.from_arrays([
                     pa.array(city[keep], type=pa.int32()),
                     batch["segment_id"].take(road[keep]).cast(pa.string()),
@@ -150,6 +158,7 @@ def city_layers(con, staging, out, cities, polygons):
         """
         SELECT roads.city_id, masks.mapillary, masks.kartaview, masks.srview, geometry_wkb
         FROM read_parquet(?) AS roads JOIN masks USING (segment_id)
+        WHERE roads.city_id >= 0
         ORDER BY roads.city_id
         """,
         [str(staging)],
@@ -247,6 +256,7 @@ def aggregate(staging, coverage, database, cities, polygons, scratch):
                        sum(CASE WHEN (kartaview & year_mask) != 0 THEN metres ELSE 0 END) AS kartaview_m,
                        sum(CASE WHEN (srview & year_mask) != 0 THEN metres ELSE 0 END) AS srview_m
                 FROM patterns CROSS JOIN periods
+                WHERE city_id >= 0
                 GROUP BY GROUPING SETS ((city_id, year, start_year, road_class), (city_id, year, start_year))
             )
             SELECT city_id, year, start_year, road_class, road_m / 1000,
@@ -278,6 +288,10 @@ def aggregate(staging, coverage, database, cities, polygons, scratch):
                     mapillary_km REAL NOT NULL, kartaview_km REAL NOT NULL, srview_km REAL NOT NULL,
                     PRIMARY KEY (year, start_year, road_class, sources)
                 ) WITHOUT ROWID;
+                CREATE TABLE city_overview (
+                    year INTEGER NOT NULL, start_year INTEGER NOT NULL, sources INTEGER NOT NULL,
+                    road_km REAL NOT NULL, PRIMARY KEY (year, start_year, sources)
+                ) WITHOUT ROWID;
                 """
             )
             out.executemany("INSERT INTO cities VALUES (?, ?, ?, ?)", cities)
@@ -303,6 +317,18 @@ def aggregate(staging, coverage, database, cities, polygons, scratch):
             """)
             out.executemany("INSERT INTO statewide_windows VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                             statewide.fetchall())
+            overview = con.execute("""
+                WITH active AS (
+                    SELECT year, start_year, metres,
+                           ((mapillary & year_mask) != 0)::INTEGER
+                           + ((kartaview & year_mask) != 0)::INTEGER
+                           + ((srview & year_mask) != 0)::INTEGER AS sources
+                    FROM patterns CROSS JOIN periods WHERE city_id = ?
+                )
+                SELECT year, start_year, sources, sum(metres) / 1000
+                FROM active GROUP BY year, start_year, sources
+            """, [OVERVIEW_ID])
+            out.executemany("INSERT INTO city_overview VALUES (?, ?, ?, ?)", overview.fetchall())
             print("Building city boundary and provider vector layers", flush=True)
             city_layers(con, staging, out, cities, polygons)
 

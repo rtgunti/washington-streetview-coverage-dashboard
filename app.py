@@ -1099,6 +1099,28 @@ def render_explore_tab(
         )
 
 
+def render_coverage_breakdown(mix: pd.DataFrame) -> None:
+    breakdown = mix.set_index("availability").reindex(OVERLAP_COLORS, fill_value=0)
+    legend_items = []
+    for name, color in OVERLAP_COLORS.items():
+        row = breakdown.loc[name]
+        legend_items.append(
+            '<div><div style="display:flex;align-items:center;gap:.45rem">'
+            f'<span aria-hidden="true" style="width:.75rem;height:.75rem;'
+            f'border-radius:2px;background:{color}"></span>{name}</div>'
+            f'<strong>{row.share_pct:.2f}%</strong> · {row.road_km:,.1f} km</div>'
+        )
+    st.markdown(
+        '<div role="group" aria-label="Coverage breakdown" '
+        'style="display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));'
+        'gap:.65rem 1rem;margin-bottom:.5rem">'
+        + "".join(legend_items)
+        + "</div>",
+        unsafe_allow_html=True,
+    )
+    st.altair_chart(overlap_chart(mix), use_container_width=True)
+
+
 def render_compare_tab(
     provider_class: pd.DataFrame,
     overlap: pd.DataFrame,
@@ -1167,25 +1189,7 @@ def render_compare_tab(
             column.metric(provider, "Pending")
 
     st.subheader("Number of imagery sources across the selected road network")
-    breakdown = mix.set_index("availability").reindex(OVERLAP_COLORS, fill_value=0)
-    legend_items = []
-    for name, color in OVERLAP_COLORS.items():
-        row = breakdown.loc[name]
-        legend_items.append(
-            '<div><div style="display:flex;align-items:center;gap:.45rem">'
-            f'<span aria-hidden="true" style="width:.75rem;height:.75rem;'
-            f'border-radius:2px;background:{color}"></span>{name}</div>'
-            f'<strong>{row.share_pct:.2f}%</strong> · {row.road_km:,.1f} km</div>'
-        )
-    st.markdown(
-        '<div role="group" aria-label="Coverage breakdown" '
-        'style="display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));'
-        'gap:.65rem 1rem;margin-bottom:.5rem">'
-        + "".join(legend_items)
-        + "</div>",
-        unsafe_allow_html=True,
-    )
-    st.altair_chart(overlap_chart(mix), use_container_width=True)
+    render_coverage_breakdown(mix)
     st.caption(
         "The full bar is the selected road network. Gray shows roads with no imagery "
         "from any of the three sources in the selected years."
@@ -1341,7 +1345,74 @@ def render_city_map(version: int, city_id: int, start_year: int, end_year: int) 
     html(template.replace("__CITY_MAP_DATA__", data), height=510)
 
 
-def render_city_coverage() -> None:
+@st.cache_data(show_spinner=False)
+def load_city_overview(path: Path, version: int, start_year: int, end_year: int):
+    del version
+    params = (end_year, start_year)
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as connection:
+        mix = pd.read_sql_query(
+            "SELECT sources, road_km FROM city_overview WHERE year = ? AND start_year = ?",
+            connection, params=params,
+        )
+        cities = pd.read_sql_query(
+            """
+            SELECT cities.city_id, name || ' · ' || kind AS boundary, any_pct,
+                   max(0, road_km - any_km) AS uncovered_km, coalesce(road_km, 0) AS road_km
+            FROM cities LEFT JOIN coverage ON coverage.city_id = cities.city_id
+                AND year = ? AND start_year = ? AND road_class = 'ALL'
+            ORDER BY uncovered_km DESC NULLS LAST, name, kind, slug
+            """,
+            connection, params=params,
+        )
+    mix["availability"] = mix["sources"].map(dict(enumerate(
+        ["Neither", "One source", "Two sources", "All three"]
+    )))
+    mix["order"] = mix["availability"].map({name: index for index, name in enumerate(OVERLAP_COLORS)})
+    total = mix["road_km"].sum()
+    mix["share_pct"] = mix["road_km"] * 100 / total if total else 0.0
+    return mix, cities
+
+
+def render_city_overview(start_year: int, end_year: int) -> None:
+    mix, cities = load_city_overview(
+        CITY_COVERAGE_DB, file_version(CITY_COVERAGE_DB), start_year, end_year
+    )
+    covered_km = mix.loc[mix["sources"] > 0, "road_km"].sum()
+    total_km = mix["road_km"].sum()
+    st.subheader("Coverage across all processing boundaries")
+    if total_km:
+        st.metric(
+            f"Any-source coverage · {covered_km:,.0f} of {total_km:,.0f} km",
+            f"{covered_km / total_km:.2%}",
+        )
+        render_coverage_breakdown(mix)
+    st.caption("Road portions inside overlapping boundaries count once in the combined bar.")
+
+    st.subheader("Coverage by city or processing boundary")
+    search = st.text_input("Search boundaries", placeholder="Enter a city or boundary name")
+    if search.strip():
+        cities = cities[cities["boundary"].str.contains(search.strip(), case=False, regex=False)]
+    if cities.empty:
+        st.info("No boundaries match your search.")
+        return
+    st.caption("Click a column heading to sort. Select a row to open City detail.")
+    selection = st.dataframe(
+        cities.drop(columns="city_id"),
+        hide_index=True, use_container_width=True,
+        on_select="rerun", selection_mode="single-row",
+        column_config={
+            "boundary": "City or boundary",
+            "any_pct": st.column_config.NumberColumn("Any-source coverage (%)", format="%.2f"),
+            "uncovered_km": st.column_config.NumberColumn("Uncovered (km)", format="%.2f"),
+            "road_km": st.column_config.NumberColumn("Total roads (km)", format="%.2f"),
+        },
+    )
+    if selection.selection.rows:
+        st.session_state["open_city_detail"] = int(cities.iloc[selection.selection.rows[0]].city_id)
+        st.rerun()
+
+
+def render_city_coverage(start_year: int, end_year: int) -> None:
     if not CITY_COVERAGE_DB.is_file():
         st.info("The precomputed city coverage dataset is unavailable.")
         return
@@ -1353,9 +1424,8 @@ def render_city_coverage() -> None:
     }
     city_id = st.selectbox(
         "City or processing boundary", list(labels),
-        index=None, placeholder="Search for a city", format_func=labels.__getitem__,
+        index=None, placeholder="Search for a city", format_func=labels.__getitem__, key="city_detail_id",
     )
-    start_year, end_year = choose_coverage_period(YEARS, "city")
     if city_id is None:
         st.info("Choose a city or processing boundary to see its coverage.")
         return
@@ -1399,24 +1469,7 @@ def render_city_coverage() -> None:
 
 
 def main() -> None:
-    if not STATEWIDE_CSV.is_file() or not ROAD_CLASS_CSV.is_file():
-        st.error("Annual coverage CSVs are not available yet.")
-        live_collection_status()
-        st.stop()
-
-    statewide = load_csv(str(STATEWIDE_CSV), file_version(STATEWIDE_CSV))
-    by_class = load_csv(str(ROAD_CLASS_CSV), file_version(ROAD_CLASS_CSV))
-    providers = sorted(
-        statewide["provider"].dropna().unique(),
-        key=lambda p: list(PROVIDER_COLORS).index(p) if p in PROVIDER_COLORS else 99,
-    )
-    available_years = [
-        int(year)
-        for year in sorted(statewide["capture_year"].dropna().astype(int).unique())
-    ]
-    complete_comparison = set(PROVIDER_COLORS).issubset(providers)
-
-    first_year, latest_year = min(available_years), max(available_years)
+    first_year, latest_year = min(YEARS), max(YEARS)
     st.markdown(
         f'<div class="coverage-kicker">Washington State · {first_year}–{latest_year}</div>',
         unsafe_allow_html=True,
@@ -1428,9 +1481,8 @@ def main() -> None:
     st.markdown(
         """
         <div class="coverage-subtitle">
-        See where Washington's roads have street-view imagery—and where the map
-        still goes dark. Compare Mapillary, KartaView, and WSDOT SRView coverage across the
-        Overture road network, by year and road class.
+        See where our processing areas have street-view imagery from Mapillary,
+        KartaView, and WSDOT SRView.
         </div>
         """,
         unsafe_allow_html=True,
@@ -1439,13 +1491,32 @@ def main() -> None:
         f'<span class="status-chip">Analysis snapshot · {latest_data_time()}</span>',
         unsafe_allow_html=True,
     )
+    pending_city = st.session_state.pop("open_city_detail", None)
+    if pending_city is not None:
+        st.session_state["coverage_area"] = "City detail"
+        st.session_state["city_detail_id"] = pending_city
     report_view = st.radio(
-        "Coverage area", ["Statewide", "City coverage"], horizontal=True,
+        "Coverage area", ["City overview", "City detail", "Statewide"], horizontal=True,
         key="coverage_area",
     )
-    if report_view == "City coverage":
-        render_city_coverage()
+    if not CITY_COVERAGE_DB.is_file():
+        st.error("The precomputed coverage windows are missing.")
         return
+    start_year, end_year = choose_coverage_period(YEARS, "coverage")
+    if report_view == "City overview":
+        render_city_overview(start_year, end_year)
+        return
+    if report_view == "City detail":
+        render_city_coverage(start_year, end_year)
+        return
+
+    if not STATEWIDE_CSV.is_file() or not ROAD_CLASS_CSV.is_file():
+        st.error("Annual coverage CSVs are not available yet.")
+        live_collection_status()
+        st.stop()
+    statewide = load_csv(str(STATEWIDE_CSV), file_version(STATEWIDE_CSV))
+    by_class = load_csv(str(ROAD_CLASS_CSV), file_version(ROAD_CLASS_CSV))
+    complete_comparison = set(PROVIDER_COLORS).issubset(statewide["provider"])
     if not complete_comparison:
         st.warning("One or more provider datasets are incomplete; comparison results may be partial.")
 
@@ -1490,10 +1561,6 @@ def main() -> None:
     )
     st.caption(f"Road network in view: {selection_name} · {selected_road_km:,.0f} km")
 
-    if not CITY_COVERAGE_DB.is_file():
-        st.error("The precomputed coverage windows are missing.")
-        st.stop()
-    start_year, end_year = choose_coverage_period(available_years, "statewide")
     provider_class, overlap = load_statewide_window(
         CITY_COVERAGE_DB, file_version(CITY_COVERAGE_DB), start_year, end_year
     )
