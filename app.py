@@ -440,10 +440,8 @@ def combined_class_chart(frame: pd.DataFrame) -> alt.LayerChart:
 def overlap_chart(frame: pd.DataFrame) -> alt.VConcatChart:
     order = ["One source", "Two sources", "All three", "Neither"]
     colors = ["#8fc7ba", "#397c6f", "#17231f", "#c8ceca"]
-    tick_step = 50_000
     total_road_km = float(frame["road_km"].sum())
-    axis_max = max(tick_step, int(np.ceil(total_road_km / tick_step) * tick_step))
-    tick_values = list(range(0, axis_max + tick_step, tick_step))
+    axis_max = total_road_km if total_road_km > 0 else 1.0
     shared_scale = alt.Scale(domain=[0, axis_max], nice=False)
 
     bars = (
@@ -466,8 +464,8 @@ def overlap_chart(frame: pd.DataFrame) -> alt.VConcatChart:
             order=alt.Order("order:Q"),
             tooltip=[
                 alt.Tooltip("availability:N", title="Availability"),
-                alt.Tooltip("road_km:Q", title="Road network", format=",.0f"),
-                alt.Tooltip("share_pct:Q", title="Share", format=".2f"),
+                alt.Tooltip("road_km:Q", title="Road length (km)", format=",.1f"),
+                alt.Tooltip("share_pct:Q", title="Share of selected roads (%)", format=".2f"),
             ],
         )
         .properties(height=54)
@@ -480,8 +478,8 @@ def overlap_chart(frame: pd.DataFrame) -> alt.VConcatChart:
                 "road_km:Q",
                 scale=shared_scale,
                 axis=alt.Axis(
-                    values=tick_values,
-                    format=",d",
+                    tickCount=5,
+                    format=",~f",
                     labelColor="#27332e",
                     labelFontSize=13,
                     labelPadding=9,
@@ -1168,8 +1166,8 @@ def render_compare_tab(
     st.subheader("Number of imagery sources across the selected road network")
     st.altair_chart(overlap_chart(mix), use_container_width=True)
     st.caption(
-        "Each unique Overture segment is classified by whether one, two, or all three "
-        "imagery sources had coverage in the selected period."
+        "The full bar is the selected road network. Gray shows roads with no imagery "
+        "from any of the three sources in the selected years."
     )
     combined_class = (
         selected_overlap.groupby("road_class", as_index=False)
@@ -1464,7 +1462,7 @@ def main() -> None:
         "All road classes"
         if len(selected_classes) == len(road_options)
         else (
-            "1 road class"
+            selected_classes[0].replace("_", " ").capitalize()
             if len(selected_classes) == 1
             else f"{len(selected_classes)} road classes"
         )
