@@ -41,7 +41,7 @@
       }
       const map = new maplibregl.Map({
         container, style: data.basemap, center: bounds.getCenter(),
-        scrollZoom: false, dragRotate: false, pitchWithRotate: false
+        scrollZoom: true, dragRotate: false, pitchWithRotate: false
       });
       map.on("error", event => console.error(event.error));
       map.addControl(new maplibregl.NavigationControl({showCompass: false}), "top-left");
@@ -88,10 +88,6 @@
         fit();
       });
       fit();
-      window.addEventListener("resize", () => {
-        map.resize();
-        fit();
-      });
     }
     showMap().catch(error => {
       console.error(error);
