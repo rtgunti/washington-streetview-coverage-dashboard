@@ -1286,7 +1286,8 @@ def load_city_summary(path: Path, version: int, city_id: int, start_year: int, e
 
 
 @st.cache_data(show_spinner=False, max_entries=16)
-def load_city_map(path: Path, version: int, city_id: int, start_year: int, end_year: int) -> str | None:
+def load_city_map(path: Path, version: int, city_id: int, start_year: int, end_year: int,
+                  road_classes: tuple[str, ...]) -> str | None:
     del version
     with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as connection:
         if connection.execute(
@@ -1298,20 +1299,14 @@ def load_city_map(path: Path, version: int, city_id: int, start_year: int, end_y
         ).fetchone()
         if boundary is None:
             return None
-        if start_year in (YEARS[0], end_year):
-            mode = "Annual" if start_year == end_year else "Cumulative"
-            rows = connection.execute(
-                """SELECT provider, geometry FROM city_map_period JOIN city_map_layer USING (layer_id)
-                   WHERE city_id = ? AND year = ? AND mode = ?""",
-                (city_id, end_year, mode),
-            )
-        else:
-            mask = (2 << (end_year - YEARS[0])) - (1 << (start_year - YEARS[0]))
-            rows = connection.execute(
-                """SELECT provider, geometry FROM city_map_year_pattern
-                   WHERE city_id = ? AND (year_mask & ?) != 0 ORDER BY provider, year_mask""",
-                (city_id, mask),
-            )
+        mask = (2 << (end_year - YEARS[0])) - (1 << (start_year - YEARS[0]))
+        placeholders = ",".join("?" for _ in road_classes)
+        rows = connection.execute(
+            f"""SELECT provider, geometry FROM city_map_year_pattern
+                WHERE city_id = ? AND (year_mask & ?) != 0
+                  AND road_class IN ({placeholders}) ORDER BY provider, road_class, year_mask""",
+            (city_id, mask, *road_classes),
+        )
         layers: dict[str, list[str]] = {}
         for provider, geometry in rows:
             layers.setdefault(provider, []).append(base64.b64encode(geometry).decode("ascii"))
@@ -1333,10 +1328,11 @@ def load_city_map(path: Path, version: int, city_id: int, start_year: int, end_y
     ).replace("<", "\\u003c")
 
 
-def render_city_map(version: int, city_id: int, start_year: int, end_year: int) -> None:
+def render_city_map(version: int, city_id: int, start_year: int, end_year: int,
+                    road_classes: tuple[str, ...]) -> None:
     from streamlit.components.v1 import html
 
-    data = load_city_map(CITY_COVERAGE_DB, version, city_id, start_year, end_year)
+    data = load_city_map(CITY_COVERAGE_DB, version, city_id, start_year, end_year, road_classes)
     if data is None:
         st.info("The precomputed city map is unavailable.")
         return
@@ -1346,20 +1342,31 @@ def render_city_map(version: int, city_id: int, start_year: int, end_year: int) 
 
 
 @st.cache_data(show_spinner=False)
-def load_city_overview(path: Path, version: int, start_year: int, end_year: int):
+def load_city_overview(path: Path, version: int, start_year: int, end_year: int,
+                       road_classes: tuple[str, ...]):
     del version
-    params = (end_year, start_year)
+    params = (end_year, start_year, *road_classes)
+    placeholders = ",".join("?" for _ in road_classes)
     with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as connection:
         mix = pd.read_sql_query(
-            "SELECT sources, road_km FROM city_overview WHERE year = ? AND start_year = ?",
+            f"""SELECT sources, sum(road_km) AS road_km FROM city_overview
+                WHERE year = ? AND start_year = ? AND road_class IN ({placeholders})
+                GROUP BY sources""",
             connection, params=params,
         )
         cities = pd.read_sql_query(
-            """
-            SELECT cities.city_id, name || ' · ' || kind AS boundary, any_pct,
-                   max(0, road_km - any_km) AS uncovered_km, coalesce(road_km, 0) AS road_km
-            FROM cities LEFT JOIN coverage ON coverage.city_id = cities.city_id
-                AND year = ? AND start_year = ? AND road_class = 'ALL'
+            f"""
+            WITH totals AS (
+                SELECT city_id, sum(road_km) AS road_km, sum(any_km) AS any_km
+                FROM coverage WHERE year = ? AND start_year = ?
+                  AND road_class IN ({placeholders})
+                GROUP BY city_id
+            )
+            SELECT cities.city_id, name || ' · ' || kind AS boundary,
+                   100.0 * any_km / nullif(road_km, 0) AS any_pct,
+                   max(0, road_km - any_km) AS uncovered_km,
+                   coalesce(road_km, 0) AS road_km
+            FROM cities LEFT JOIN totals USING (city_id)
             ORDER BY uncovered_km DESC NULLS LAST, name, kind, slug
             """,
             connection, params=params,
@@ -1373,9 +1380,9 @@ def load_city_overview(path: Path, version: int, start_year: int, end_year: int)
     return mix, cities
 
 
-def render_city_overview(start_year: int, end_year: int) -> None:
+def render_city_overview(start_year: int, end_year: int, road_classes: tuple[str, ...]) -> None:
     mix, cities = load_city_overview(
-        CITY_COVERAGE_DB, file_version(CITY_COVERAGE_DB), start_year, end_year
+        CITY_COVERAGE_DB, file_version(CITY_COVERAGE_DB), start_year, end_year, road_classes
     )
     covered_km = mix.loc[mix["sources"] > 0, "road_km"].sum()
     total_km = mix["road_km"].sum()
@@ -1386,6 +1393,8 @@ def render_city_overview(start_year: int, end_year: int) -> None:
             f"{covered_km / total_km:.2%}",
         )
         render_coverage_breakdown(mix)
+    else:
+        st.info("The processing boundaries contain no roads in the selected classes.")
     st.caption("Road portions inside overlapping boundaries count once in the combined bar.")
 
     st.subheader("Coverage by city or processing boundary")
@@ -1412,7 +1421,7 @@ def render_city_overview(start_year: int, end_year: int) -> None:
         st.rerun()
 
 
-def render_city_coverage(start_year: int, end_year: int) -> None:
+def render_city_coverage(start_year: int, end_year: int, road_classes: tuple[str, ...]) -> None:
     if not CITY_COVERAGE_DB.is_file():
         st.info("The precomputed city coverage dataset is unavailable.")
         return
@@ -1430,23 +1439,24 @@ def render_city_coverage(start_year: int, end_year: int) -> None:
         st.info("Choose a city or processing boundary to see its coverage.")
         return
     summary = load_city_summary(CITY_COVERAGE_DB, version, city_id, start_year, end_year)
+    summary = summary.loc[summary.index.isin(road_classes)]
     if summary.empty:
-        st.info("This boundary contains no road length in the canonical Overture network.")
-        render_city_map(version, city_id, start_year, end_year)
+        st.info("This boundary contains no Overture roads in the selected classes.")
+        render_city_map(version, city_id, start_year, end_year, road_classes)
         return
-    totals = summary.loc["ALL"]
+    totals = summary.select_dtypes(include="number").filter(regex="_km$").sum()
     period = coverage_period_label(start_year, end_year)
     st.subheader(f"{labels[city_id]} · {period}")
     st.caption(f"Overture road network inside the boundary · {totals.road_km:,.2f} km")
     sources = {"Any source": "any", **{provider: provider.lower() for provider in PROVIDER_COLORS}}
     for column, (label, field) in zip(st.columns([1.4, 1, 1, 1]), sources.items()):
-        column.metric(f"{label} · {totals[f'{field}_km']:,.2f} km", f"{totals[f'{field}_pct']:.2f}%")
+        covered_km = totals[f"{field}_km"]
+        column.metric(f"{label} · {covered_km:,.2f} km", f"{covered_km / totals.road_km:.2%}")
 
-    render_city_map(version, city_id, start_year, end_year)
+    render_city_map(version, city_id, start_year, end_year, road_classes)
 
     st.subheader("Coverage by road class")
     classes = [road_class for road_class in ROAD_CLASS_ORDER if road_class in summary.index]
-    classes.extend(sorted(set(summary.index) - set(classes) - {"ALL"}))
     table = summary.loc[classes, ["road_km", *(f"{field}_pct" for field in sources.values())]]
     table.index = table.index.str.replace("_", " ").str.title()
     st.dataframe(
@@ -1491,6 +1501,13 @@ def main() -> None:
         f'<span class="status-chip">Analysis snapshot · {latest_data_time()}</span>',
         unsafe_allow_html=True,
     )
+    if "selected_road_classes" not in st.session_state:
+        st.session_state["selected_road_classes"] = list(ROAD_CLASS_ORDER)
+    selected_before = st.session_state["selected_road_classes"]
+    with st.expander(f"Road classes · {len(selected_before)} of {len(ROAD_CLASS_ORDER)} selected"):
+        selected_classes = st.multiselect(
+            "Road classes for all views", ROAD_CLASS_ORDER, key="selected_road_classes",
+        )
     pending_city = st.session_state.pop("open_city_detail", None)
     if pending_city is not None:
         st.session_state["coverage_area"] = "City detail"
@@ -1503,11 +1520,15 @@ def main() -> None:
         st.error("The precomputed coverage windows are missing.")
         return
     start_year, end_year = choose_coverage_period(YEARS, "coverage")
+    if not selected_classes:
+        st.info("Select at least one road class to see coverage.")
+        return
+    road_classes = tuple(name for name in ROAD_CLASS_ORDER if name in selected_classes)
     if report_view == "City overview":
-        render_city_overview(start_year, end_year)
+        render_city_overview(start_year, end_year, road_classes)
         return
     if report_view == "City detail":
-        render_city_coverage(start_year, end_year)
+        render_city_coverage(start_year, end_year, road_classes)
         return
 
     if not STATEWIDE_CSV.is_file() or not ROAD_CLASS_CSV.is_file():
@@ -1520,26 +1541,6 @@ def main() -> None:
     if not complete_comparison:
         st.warning("One or more provider datasets are incomplete; comparison results may be partial.")
 
-    road_options = [
-        rc
-        for rc in ROAD_CLASS_ORDER
-        if rc in set(by_class.loc[~by_class["road_class"].eq("ALL"), "road_class"])
-    ]
-    if "selected_road_classes" not in st.session_state:
-        st.session_state["selected_road_classes"] = road_options
-    selected_before = [
-        road_class
-        for road_class in st.session_state["selected_road_classes"]
-        if road_class in road_options
-    ]
-    with st.expander(
-        f"Road classes · {len(selected_before)} of {len(road_options)} selected"
-    ):
-        selected_classes = st.multiselect(
-            "Road classes included in every map and metric",
-            road_options,
-            key="selected_road_classes",
-        )
     denominator_by_class = (
         by_class.loc[~by_class["road_class"].eq("ALL")]
         .drop_duplicates("road_class")
@@ -1552,7 +1553,7 @@ def main() -> None:
     )
     selection_name = (
         "All road classes"
-        if len(selected_classes) == len(road_options)
+        if len(selected_classes) == len(ROAD_CLASS_ORDER)
         else (
             selected_classes[0].replace("_", " ").capitalize()
             if len(selected_classes) == 1

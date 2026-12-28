@@ -136,17 +136,10 @@ def city_layers(con, staging, out, cities, polygons):
         CREATE TABLE city_boundary (
             city_id INTEGER PRIMARY KEY, geometry BLOB NOT NULL
         );
-        CREATE TABLE city_map_layer (
-            layer_id INTEGER PRIMARY KEY, geometry BLOB NOT NULL
-        );
-        CREATE TABLE city_map_period (
-            city_id INTEGER NOT NULL, year INTEGER NOT NULL, mode TEXT NOT NULL,
-            provider TEXT NOT NULL, layer_id INTEGER NOT NULL,
-            PRIMARY KEY (city_id, year, mode, provider)
-        ) WITHOUT ROWID;
         CREATE TABLE city_map_year_pattern (
             city_id INTEGER NOT NULL, provider TEXT NOT NULL, year_mask INTEGER NOT NULL,
-            geometry BLOB NOT NULL, PRIMARY KEY (city_id, provider, year_mask)
+            road_class TEXT NOT NULL, geometry BLOB NOT NULL,
+            PRIMARY KEY (city_id, provider, road_class, year_mask)
         ) WITHOUT ROWID;
         """
     )
@@ -156,7 +149,8 @@ def city_layers(con, staging, out, cities, polygons):
     )
     rows = con.execute(
         """
-        SELECT roads.city_id, masks.mapillary, masks.kartaview, masks.srview, geometry_wkb
+        SELECT roads.city_id, masks.mapillary, masks.kartaview, masks.srview,
+               geometry_wkb, roads.road_class
         FROM read_parquet(?) AS roads JOIN masks USING (segment_id)
         WHERE roads.city_id >= 0
         ORDER BY roads.city_id
@@ -173,33 +167,16 @@ def city_layers(con, staging, out, cities, polygons):
         lines, parents = shapely.get_parts(parts, return_index=True)
         keep = shapely.get_type_id(lines) == 1
         lines, indexes = lines[keep], indexes[parents[keep]]
+        classes = np.array([row[5] for row in records])[indexes]
         for column, provider in enumerate(PROVIDERS, 1):
             flags = np.array([row[column] or 0 for row in records], dtype=np.uint8)[indexes]
-            active_years = int(np.bitwise_or.reduce(flags, initial=0))
-            if not active_years:
-                continue
-            for pattern in np.unique(flags[flags != 0]):
-                geometry = shapely.line_merge(shapely.multilinestrings(lines[flags == pattern]))
-                out.execute(
-                    "INSERT INTO city_map_year_pattern VALUES (?, ?, ?, ?)",
-                    (city_id, provider, int(pattern), encode_geometry(geometry, transform)),
-                )
-            layer_ids = {}
-            for year in YEARS:
-                bit = 1 << (year - YEARS.start)
-                for mode, mask in (("Annual", bit), ("Cumulative", (bit << 1) - 1)):
-                    mask &= active_years
-                    if not mask:
-                        continue
-                    if mask not in layer_ids:
-                        geometry = shapely.line_merge(shapely.multilinestrings(lines[(flags & mask) != 0]))
-                        layer_ids[mask] = out.execute(
-                            "INSERT INTO city_map_layer (geometry) VALUES (?)",
-                            (encode_geometry(geometry, transform),),
-                        ).lastrowid
+            for road_class in np.unique(classes[flags != 0]):
+                class_mask = classes == road_class
+                for pattern in np.unique(flags[class_mask & (flags != 0)]):
+                    geometry = shapely.line_merge(shapely.multilinestrings(lines[class_mask & (flags == pattern)]))
                     out.execute(
-                        "INSERT INTO city_map_period VALUES (?, ?, ?, ?, ?)",
-                        (city_id, year, mode, provider, layer_ids[mask]),
+                        "INSERT INTO city_map_year_pattern VALUES (?, ?, ?, ?, ?)",
+                        (city_id, provider, int(pattern), str(road_class), encode_geometry(geometry, transform)),
                     )
 
 
@@ -289,8 +266,9 @@ def aggregate(staging, coverage, database, cities, polygons, scratch):
                     PRIMARY KEY (year, start_year, road_class, sources)
                 ) WITHOUT ROWID;
                 CREATE TABLE city_overview (
-                    year INTEGER NOT NULL, start_year INTEGER NOT NULL, sources INTEGER NOT NULL,
-                    road_km REAL NOT NULL, PRIMARY KEY (year, start_year, sources)
+                    year INTEGER NOT NULL, start_year INTEGER NOT NULL, road_class TEXT NOT NULL,
+                    sources INTEGER NOT NULL, road_km REAL NOT NULL,
+                    PRIMARY KEY (year, start_year, road_class, sources)
                 ) WITHOUT ROWID;
                 """
             )
@@ -319,16 +297,16 @@ def aggregate(staging, coverage, database, cities, polygons, scratch):
                             statewide.fetchall())
             overview = con.execute("""
                 WITH active AS (
-                    SELECT year, start_year, metres,
+                    SELECT year, start_year, road_class, metres,
                            ((mapillary & year_mask) != 0)::INTEGER
                            + ((kartaview & year_mask) != 0)::INTEGER
                            + ((srview & year_mask) != 0)::INTEGER AS sources
                     FROM patterns CROSS JOIN periods WHERE city_id = ?
                 )
-                SELECT year, start_year, sources, sum(metres) / 1000
-                FROM active GROUP BY year, start_year, sources
+                SELECT year, start_year, road_class, sources, sum(metres) / 1000
+                FROM active GROUP BY year, start_year, road_class, sources
             """, [OVERVIEW_ID])
-            out.executemany("INSERT INTO city_overview VALUES (?, ?, ?, ?)", overview.fetchall())
+            out.executemany("INSERT INTO city_overview VALUES (?, ?, ?, ?, ?)", overview.fetchall())
             print("Building city boundary and provider vector layers", flush=True)
             city_layers(con, staging, out, cities, polygons)
 
