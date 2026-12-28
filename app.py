@@ -1400,12 +1400,13 @@ def render_city_overview(start_year: int, end_year: int, road_classes: tuple[str
     st.subheader("Coverage by city or processing boundary")
     labels = cities.sort_values("boundary").set_index("city_id")["boundary"].to_dict()
     boundary_id = st.selectbox(
-        "Search boundaries", list(labels), index=None,
+        "Find a city or boundary", list(labels), index=None,
         placeholder="Type a city or boundary name", format_func=labels.__getitem__,
         key="city_overview_boundary",
     )
     if boundary_id is not None:
-        cities = cities.loc[cities["city_id"].eq(boundary_id)]
+        st.session_state["open_city_detail"] = int(boundary_id)
+        st.rerun()
     st.caption("Click a column heading to sort. Select a row to open City detail.")
     selection = st.dataframe(
         cities.drop(columns="city_id"),
