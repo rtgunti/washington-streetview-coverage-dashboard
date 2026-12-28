@@ -1398,12 +1398,14 @@ def render_city_overview(start_year: int, end_year: int, road_classes: tuple[str
     st.caption("Road portions inside overlapping boundaries count once in the combined bar.")
 
     st.subheader("Coverage by city or processing boundary")
-    search = st.text_input("Search boundaries", placeholder="Enter a city or boundary name")
-    if search.strip():
-        cities = cities[cities["boundary"].str.contains(search.strip(), case=False, regex=False)]
-    if cities.empty:
-        st.info("No boundaries match your search.")
-        return
+    labels = cities.sort_values("boundary").set_index("city_id")["boundary"].to_dict()
+    boundary_id = st.selectbox(
+        "Search boundaries", list(labels), index=None,
+        placeholder="Type a city or boundary name", format_func=labels.__getitem__,
+        key="city_overview_boundary",
+    )
+    if boundary_id is not None:
+        cities = cities.loc[cities["city_id"].eq(boundary_id)]
     st.caption("Click a column heading to sort. Select a row to open City detail.")
     selection = st.dataframe(
         cities.drop(columns="city_id"),
