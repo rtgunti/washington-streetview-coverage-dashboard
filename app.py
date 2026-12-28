@@ -1388,23 +1388,13 @@ def render_cities(start_year: int, end_year: int, road_classes: tuple[str, ...])
         st.info("The processing boundaries contain no roads in the selected classes.")
     st.caption("Road portions inside overlapping boundaries count once in the combined bar.")
 
-    st.subheader("Explore a city or processing boundary")
-    labels = cities.sort_values("boundary").set_index("city_id")["boundary"].to_dict()
-    city_id = st.selectbox(
-        "Find a city or boundary", list(labels), index=None,
-        placeholder="Type a city or boundary name", format_func=labels.__getitem__,
-        key="city_detail_id",
-    )
-    if city_id is not None:
-        render_city_coverage(version, city_id, labels[city_id], start_year, end_year, road_classes)
-
     def select_boundary_row() -> None:
         rows = st.session_state["city_ranking"]["selection"]["rows"]
         if rows:
             st.session_state["city_detail_id"] = int(cities.iloc[rows[0]].city_id)
 
     st.subheader("Compare boundaries")
-    st.caption("Sort by any column or select a row to view its coverage above.")
+    st.caption("Sort by any column or select a row to view its coverage below.")
     st.dataframe(
         cities.drop(columns="city_id"),
         hide_index=True, use_container_width=True,
@@ -1416,6 +1406,16 @@ def render_cities(start_year: int, end_year: int, road_classes: tuple[str, ...])
             "road_km": st.column_config.NumberColumn("Total roads (km)", format="%.2f"),
         },
     )
+
+    st.subheader("Explore a city or processing boundary")
+    labels = cities.sort_values("boundary").set_index("city_id")["boundary"].to_dict()
+    city_id = st.selectbox(
+        "Find a city or boundary", list(labels), index=None,
+        placeholder="Type a city or boundary name", format_func=labels.__getitem__,
+        key="city_detail_id",
+    )
+    if city_id is not None:
+        render_city_coverage(version, city_id, labels[city_id], start_year, end_year, road_classes)
 
 
 def render_city_coverage(
